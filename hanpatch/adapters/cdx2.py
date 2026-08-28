@@ -42,6 +42,7 @@ from hanpatch.platforms.psp import iso9660
 from hanpatch.platforms.psp import mpb
 from hanpatch.platforms.psp import pspfs
 from hanpatch.platforms.psp import sdt
+from hanpatch.platforms.psp import sfo
 
 DATA = '/PSP_GAME/USRDIR/DATA.DAT'
 SCRIPT = 'SCRIPT.SDT'
@@ -56,6 +57,30 @@ FONT_ARCHIVES = ('FONT1.ARC', 'FONT2.ARC')
 LOGO_MEMBER = 'TITLE_LOGO.MPB'
 LOGO_PNG = 'TITLE_LOGO_ko.png'
 FONT_MAP = 'font_map.json'
+
+#: Archive members whose PLAYER-VISIBLE TEXT IS DRAWN INTO THE TEXELS, so the
+#: corpus can never reach them: the prologue narration, the UI sprite sheet and
+#: the magic-circle screen. Each is authored as a whole replacement member and
+#: dropped in, exactly like the title logo one line above.
+#:
+#: They are listed here because the alternative was measured and it is worse: the
+#: three replacements existed only inside an ISO some script assembled by hand,
+#: every gate passed, and the ledger recorded the track as complete. A build from
+#: this pipeline then silently reproduced the JAPANESE members - the artefact on
+#: disk and the artefact this code can make were different images, and nothing
+#: reported it because passing through an unmodified member is normally correct.
+GRAPHIC_SURFACES = {
+    'OPENING.LDT': 'OPENING_ko.LDT',
+    'SYSGRA.ARC': 'SYSGRA_ko.ARC',
+    'MGSQANM.LDT': 'MGSQANM_ko.LDT',
+}
+
+#: The title the SYSTEM MENU shows, which lives outside the game archive: a build
+#: that translates every string on the disc still lists the game in Japanese on
+#: the XMB. Replaced only when the profile names a Korean title.
+SFO_MEMBER = '/PSP_GAME/PARAM.SFO'
+SFO_TITLE_KEY = 'TITLE'
+SFO_TITLE_PROF = 'book_title_ko'
 
 #: Files the INJECTOR reads, which means they are read on the recipient's machine
 #: too. A path that only exists where the build ran makes a bundle that cannot be
@@ -590,6 +615,70 @@ class ClassicDungeonX2(adapter.Adapter):
                     for y in range(im.height)]
         return mpb.encode(blob, rows)
 
+    @staticmethod
+    def _graphic_surfaces(fs):
+        """Whole-member image replacements, or a refusal naming what is missing.
+
+        A surface the profile DECLARES and cannot open is an error, not a skip.
+        Passing the original through would be indistinguishable from a build that
+        was never asked for the replacement, and that is precisely how three
+        finished Korean images shipped in a hand-assembled ISO while every build
+        from this code quietly emitted the Japanese ones.
+
+        An undeclared surface is skipped without comment: a title that has no
+        such artwork, or a build made before the artwork exists, is not broken.
+        """
+        declared = config.prof(BUILD_INPUTS) or {}
+        out, missing = {}, []
+        for member, name in GRAPHIC_SURFACES.items():
+            if name not in declared:
+                continue
+            path = build_input(name)
+            if path is None:
+                missing.append('%s (%s)' % (name, declared[name]))
+                continue
+            if member not in fs.names():
+                missing.append('%s: no member %s on this disc' % (name, member))
+                continue
+            with open(path, 'rb') as fh:
+                out[member] = fh.read()
+        if missing:
+            raise SystemExit(
+                'declared graphic surface(s) not readable: %s. The build would '
+                'otherwise ship the original Japanese image and report success.'
+                % ', '.join(missing))
+        if out:
+            print('graphics surfaces %s' % ', '.join(sorted(out)))
+        return out
+
+    @staticmethod
+    def _rewrite_sfo(rom):
+        """`PARAM.SFO` with a Korean `TITLE`, or None when none is declared.
+
+        Read back and compared here rather than trusted. The block is fixed-size
+        and the value is written in place, so a title that does not fit would be
+        truncated silently and the launcher would show a mangled name that no
+        later gate looks at.
+        """
+        title = config.prof(SFO_TITLE_PROF)
+        if not title:
+            return None
+        image = iso9660.Iso.from_path(rom)
+        try:
+            blob = image.read(image.find(SFO_MEMBER))
+        finally:
+            image.close()
+        block = sfo.Sfo(blob).write_value(SFO_TITLE_KEY, title)
+        if len(block) != len(blob):
+            raise SystemExit('PARAM.SFO changed size %d -> %d'
+                             % (len(blob), len(block)))
+        back = sfo.Sfo(block).value(SFO_TITLE_KEY)
+        if back != title:
+            raise SystemExit('PARAM.SFO TITLE read back as %r, not %r'
+                             % (back, title))
+        print('system menu title %r' % title)
+        return block
+
     def inject(self, entries, rom, out):
         adapter.require(rom, 'ROM')
         hangul = load_font_map()
@@ -625,6 +714,7 @@ class ClassicDungeonX2(adapter.Adapter):
             if logo:
                 replace[LOGO_MEMBER] = self._rewrite_logo(
                     fs.read(LOGO_MEMBER), logo)
+            replace.update(self._graphic_surfaces(fs))
             data = fs.build(replace, sizes)
         finally:
             buf.close()
@@ -642,6 +732,9 @@ class ClassicDungeonX2(adapter.Adapter):
             image[EBOOT_MEMBER] = eboot_new
             applied += eboot_applied
             missing += eboot_missing
+        sfo_new = self._rewrite_sfo(rom)
+        if sfo_new is not None:
+            image[SFO_MEMBER] = sfo_new
         iso9660.write(rom, out, image)
         print('inject: %d strings applied (%d interface, %d executable), '
               '%d left as source, fonts %s'
