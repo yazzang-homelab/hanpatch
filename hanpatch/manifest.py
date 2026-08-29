@@ -121,7 +121,8 @@ def build(src_path=None):
                 # of record for these keys
                 ko2, probs = translate.check(jp, ov,
                                              glossary.relevant(gl, [jp], fam),
-                                             fam, capmod.group(fam, key))
+                                             fam, capmod.group(fam, key),
+                                             key=f'{fam}/{key}')
                 if probs:
                     problems.append(f'{fam}:{key} (override) :: {probs}')
                     continue
@@ -132,7 +133,8 @@ def build(src_path=None):
                 problems.append(f'no translation for {fam}:{key}')
                 continue
             ko2, probs = translate.check(en, ko, glossary.relevant(gl, [en], fam),
-                                         fam, capmod.group(fam, key))
+                                         fam, capmod.group(fam, key),
+                                         key=f'{fam}/{key}')
             if probs:
                 problems.append(f'{fam}:{key} :: {probs}')
                 continue

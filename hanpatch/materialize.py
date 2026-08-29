@@ -48,7 +48,7 @@ def main():
             examined += 1
             ko2, probs = translate.check(
                 en, ko, glossary.relevant(gl, [en], family), family,
-                capmod.group(family, it['key']))
+                capmod.group(family, it['key']), key=f"{family}/{it['key']}")
             if probs:
                 bad.append((f"{family}:{it['key']}", probs))
             else:

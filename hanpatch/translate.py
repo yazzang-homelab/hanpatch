@@ -76,6 +76,31 @@ def source_lang():
     return config.source_lang()
 
 
+#: Rows whose whitespace is a coordinate system rather than layout padding.
+#:
+#: Only a FIXED-SLOT row qualifies - one written back into a byte slot the engine
+#: draws into verbatim. A string-table row is re-flowed by `wrap.fits`, so declaring
+#: one here would not preserve anything; it would only switch off a rule. The shape of
+#: the source cannot decide this: 52 rows on this disc carry a padding run of three or
+#: more and 42 of them are string-table rows.
+#:
+#: The declaration is therefore VERIFIED, not trusted. A key that is not an executable
+#: offset row is refused loudly, because an exemption nobody can check is the same
+#: thing as a loosened rule.
+_LAYOUT_KEY = re.compile(r'^eboot\.elf/off[0-9a-f]+$')
+
+
+def layout_keys():
+    declared = config.prof('layout_keys') or ()
+    bad = [k for k in declared if not _LAYOUT_KEY.match(k)]
+    if bad:
+        raise SystemExit(
+            'layout_keys may only name executable slot rows (eboot.elf/off<hex>); '
+            'a string-table row is re-flowed and declaring it here would switch off '
+            'the rule rather than preserve a layout. Refused: %s' % ', '.join(bad))
+    return frozenset(declared)
+
+
 def _fullwidth_is_device():
     """Whether fullwidth Latin is this title's authoring device (must be translated).
 
@@ -486,7 +511,7 @@ def normalise_punctuation(ko):
     return _ORPHAN_SPACE.sub('', ''.join(out))
 
 
-def normalise_ja_layout(en, ko):
+def normalise_ja_layout(en, ko, key=None):
     """Strip the source's layout padding out of a Japanese-sourced translation.
 
     Only the ja path: an English source has no ideographic padding convention, and the
@@ -494,7 +519,19 @@ def normalise_ja_layout(en, ko):
 
     Whitespace INSIDE a tag is left alone - `{2とくてん}` and friends are markup, and
     collapsing a run there would rewrite a delimiter rather than a layout artefact.
+
+    The premise of this rule is that padding is an artefact and `wrap.fits` re-flows the
+    text afterwards. That premise fails on a FIXED-SLOT template, where the padding IS
+    the coordinate system and nothing re-flows: `歩き` + 5 spaces + `走り` + 4 spaces is a
+    13-column header the engine draws numbers into. Collapsing it and running the device
+    drew `걷기 21.5리기 140` - the labels landed on top of the values.
+
+    Such a row must be DECLARED (`layout_keys` in the profile), never guessed. The source
+    shape alone is not enough to tell them apart: 52 rows on this disc carry a 3-or-more
+    padding run and 42 of them are string-table rows the engine does re-flow.
     """
+    if key is not None and key in layout_keys():
+        return ko
     if source_lang() != 'ja' or not ko:
         return ko
     out = []
@@ -521,7 +558,7 @@ def normalise_ja_layout(en, ko):
 _NORMALISE_PASSES = 4
 
 
-def check(en, ko, gl, kind='default', group=None):
+def check(en, ko, gl, kind='default', group=None, key=None):
     """Return (normalised_ko, problems) at a FIXED POINT of the rules.
 
     `_check_once` both validates and repairs, and some repairs only become
@@ -540,7 +577,7 @@ def check(en, ko, gl, kind='default', group=None):
     """
     value = ko
     for _ in range(_NORMALISE_PASSES):
-        result, problems = _check_once(en, value, gl, kind, group)
+        result, problems = _check_once(en, value, gl, kind, group, key)
         if problems:
             return result, problems
         if result == value:
@@ -550,7 +587,7 @@ def check(en, ko, gl, kind='default', group=None):
                    f'two rules are undoing each other on this row']
 
 
-def _check_once(en, ko, gl, kind='default', group=None):
+def _check_once(en, ko, gl, kind='default', group=None, key=None):
     """One pass of validate-and-repair. Callers want `check`, which iterates."""
     problems = []
     if not ko or not ko.strip():
@@ -598,12 +635,13 @@ def _check_once(en, ko, gl, kind='default', group=None):
                         f'translation has {ko.count(mark)}')
         return ko, problems
     ko = normalise_punctuation(ko)
-    ko = normalise_ja_layout(en, ko)
+    ko = normalise_ja_layout(en, ko, key)
     # Every josa decision in one pass: fixed proper nouns, `으로`, and the particles
     # that follow a runtime substitution token, which no single form can satisfy.
     ko, jprobs = josa.auto(ko, glossary.hard().values())
     problems += jprobs
-    ko, wprobs = wrap.fits(en, ko, kind, group)
+    ko, wprobs = wrap.fits(en, ko, kind, group,
+                            preserve_layout=key is not None and key in layout_keys())
     problems += wprobs
     # A field inside a fixed-stride record is bounded in BYTES, which the layout
     # gate above cannot see: a two-syllable name sits well inside any text box

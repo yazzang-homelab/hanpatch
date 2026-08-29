@@ -26,7 +26,7 @@ sys.path.insert(0, ROOT)
 from hanpatch import audit, translate  # noqa: E402
 
 
-def _fake_check(en, ko, sub, family, group):
+def _fake_check(en, ko, sub, family, group, key=None):
     """`translate.check` without a profile.
 
     The rule under test is the KEY BINDING, not the normalisation. Driving the real

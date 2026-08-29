@@ -25,6 +25,7 @@ tests/test_ldtimg.py
 tests/test_sfo.py
 tests/test_cdx2_surfaces.py
 tests/test_audit_seal_binding.py
+tests/test_layout_keys.py
 tests/test_runtime_evidence.py
 tests/test_loop.py
 tests/test_loop_seal.py

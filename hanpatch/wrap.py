@@ -849,8 +849,16 @@ def row_layout(en, ko):
     return new, probs
 
 
-def fits(en, ko, kind, group=None):
-    """Return (rewrapped_ko, problems)."""
+def fits(en, ko, kind, group=None, preserve_layout=False):
+    """Return (rewrapped_ko, problems).
+
+    `preserve_layout` is for a FIXED-SLOT row whose padding is a coordinate system
+    (`translate.layout_keys`). Re-flowing it would replace the padding with placement,
+    which is right for a row the container re-wraps and wrong for one it draws into
+    verbatim - the measured symptom was labels landing on top of their values.
+    """
+    if preserve_layout:
+        return ko, []
     if composed(kind):
         return ko.replace('\n', ' '), []
     if width_advisory(kind):

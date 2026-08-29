@@ -107,7 +107,8 @@ def main():
             stats['translated'] += 1
             sub = glossary.relevant(gl, [en], family)
             fixed, probs = translate.check(en, ko, sub, family,
-                                           capmod.group(family, it['key']))
+                                           capmod.group(family, it['key']),
+                                           key=f'{family}/{it["key"]}')
             for p in probs:
                 fails[p.split(':')[0]].append(f'{family}:{it["key"]} :: {p}')
             # A gate that only normalises cannot fail, so a rule added after the
@@ -430,7 +431,8 @@ def _seal_for(man_entries, raw, family, key, en, fails, sub, group):
     if raw is None:
         # Nothing to check it against; the seal is the only record of this row.
         return sealed
-    expected, _ = translate.check(en, raw, sub, family, group)
+    expected, _ = translate.check(en, raw, sub, family, group,
+                                  key=f'{family}/{key}')
     if expected == sealed:
         return sealed
     fails['seal-key-drift'].append(
