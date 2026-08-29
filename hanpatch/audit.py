@@ -82,6 +82,11 @@ def main():
     stats = Counter()
     register = defaultdict(Counter)
 
+    def seal_for(family, key, en, fails):
+        return _seal_for(man_entries, tm.lookup(tmdb, en), family, key, en, fails,
+                         glossary.relevant(gl, [en], family),
+                         capmod.group(family, key))
+
     for family, items in src.items():
         for it in items:
             # The same source resolution the gate and the injector use. `it['en']` alone is
@@ -92,7 +97,7 @@ def main():
             stats['total'] += 1
             ko = (override.get(family) or {}).get(it['key'])
             if ko is None:
-                ko = man_entries.get(f'{family}/{it["key"]}')
+                ko = seal_for(family, it['key'], en, fails)
             if ko is None:
                 ko = tm.lookup(tmdb, en)
             if ko is None:
@@ -396,3 +401,45 @@ def terminology_drift(src, tmdb, ko_sim=0.60):
 
 if __name__ == '__main__':
     sys.exit(main())
+
+
+def _seal_for(man_entries, raw, family, key, en, fails, sub, group):
+    """The sealed value for this row, but only if the seal still means this source.
+
+    The seal is read BY KEY and record keys on this disc are `chunkid:ordinal`.
+    Widening the script reader by one record renumbers every ordinal after it, so a key
+    that used to name one Japanese line now names its neighbour and the seal hands back
+    Korean written for a DIFFERENT line.
+
+    Measured 2026-08-29: recovering 171 records the codec had been swallowing made
+    `scr01.dsf/48:33` report source `\u3053\u3001\u3053\u308c\u306f\u2468\u3055\u3093\uff5e\u3002` against sealed Korean
+    `\ubc30\uc5d0 \uadc0\ube48 \uc804\uc6a9 \ube44\ubc00 \uc0c1\uc810\uc774 \uc5f4\ub838\uc2b5\ub2c8\ub2e4\uc694~`. Audit raised 233 failures, 133 of them
+    `tag multiset mismatch`, and every one dissolved once the rows were rebound by
+    source - they were mis-bindings, not bad translations. Blaming the translation for a
+    key that moved sends the next reader to rewrite text that was already correct.
+
+    The seal cannot simply be dropped: it carries the normalisation `translate.check`
+    applies on its return path, and auditing the raw TM instead would report that
+    normalisation as drift on every already-repaired row. So it is kept and VERIFIED -
+    trusted only where it agrees with what today's rules produce from this row's own
+    source. A disagreement is named for what it is.
+    """
+    sealed = man_entries.get(f'{family}/{key}')
+    if sealed is None:
+        return None
+    if raw is None:
+        # Nothing to check it against; the seal is the only record of this row.
+        return sealed
+    expected, _ = translate.check(en, raw, sub, family, group)
+    if expected == sealed:
+        return sealed
+    fails['seal-key-drift'].append(
+        f'{family}:{key} :: the seal at this key does not match what this row\'s '
+        f'source produces; the key most likely moved. sealed={sealed!r} '
+        f'source-derived={expected!r}')
+    return expected
+
+
+def _seal_for_test(man_entries, raw, family, key, en, fails):
+    """Test seam: the same rule without a loaded glossary or capacity table."""
+    return _seal_for(man_entries, raw, family, key, en, fails, {}, None)
