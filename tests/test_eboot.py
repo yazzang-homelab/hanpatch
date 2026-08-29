@@ -64,7 +64,38 @@ def _elf(sections):
 
 
 def _sj(text):
-    return text.encode('shift_jis')
+    return text.encode('cp932')
+
+
+def test_nec_row_is_readable():
+    """A button prompt must not vanish because of the codec that reads it.
+
+    This disc writes prompts with the NEC row - circled numbers, roman numerals,
+    the era mark. Python's `shift_jis` codec cannot decode any of those, so the
+    whole slot raised and was skipped without a word. Measured on the shipped
+    ELF: 465 slots seen with `shift_jis`, 501 with `cp932`, and the difference
+    is entirely player-facing UI including the job-list stat header. A build
+    made from the narrower reading passed every gate and drew Japanese on the
+    device, because a slot that fails to decode looks exactly like a slot that
+    holds no text.
+    """
+    prompts = ('歩き  走り \n①  ④', '⑩けってい ⑭⑮髪の色変え', '⑫㎜  情報切替',
+               'Ⅲ向きを変える', '№をえらぶ')
+    body = b''.join(_sj(t) + b'\x00' for t in prompts)
+    blob = _elf([(body, False)])
+    seen = [t for _off, _raw, t in eboot.strings(blob)]
+    case('NEC 행 프롬프트가 전부 읽힌다', seen == list(prompts))
+    # `⑫㎜  情報切替` carries no kana at all. The kana rule alone drops it, and
+    # it is on screen, so a tag has to count as evidence in its own right.
+    case('가나 없는 태그 전용 프롬프트도 남는다', '⑫㎜  情報切替' in seen)
+
+
+def test_private_use_area_is_rejected():
+    # cp932 maps 0xFF41.. into the PUA and nothing this game draws is there, so
+    # a numeric field that happens to decode must not be offered as a line.
+    blob = _elf([(b'\xff\x41\xff\x42' + _sj('あ') + b'\x00', False)])
+    case('사설 영역으로 디코드되는 숫자 필드는 버린다',
+         eboot.strings(blob) == [])
 
 
 def test_refuses_non_elf():
@@ -230,6 +261,9 @@ def main():
     test_identity_build()
     test_patch_is_in_place_and_padded()
     test_overflow_is_refused_not_truncated()
+    print('NEC 행')
+    test_nec_row_is_readable()
+    test_private_use_area_is_rejected()
     print('shipped corpus')
     test_real_elf()
     print('\n%d passed, %d failed, %d skipped'

@@ -35,6 +35,19 @@ import re
 _KANA = re.compile(
     r'[\u3040-\u309f\u30a0-\u30ff\u3005\u3006\u30fc]')
 
+#: A NEC-row substitution tag: the circled numbers and roman numerals this game
+#: uses to stand in for a button glyph, plus ㈱/№/℡ and the squared units.
+#:
+#: Counted as text evidence ALONGSIDE kana, not instead of it, because a prompt
+#: can be written entirely in kanji: `⑫㎜  情報切替` is on screen and carries no
+#: kana at all, so the kana rule alone drops it. Measured on this ELF: 12 slots
+#: hold a tag and no kana, and every one of the 12 is player-facing UI
+#: (`⑯再生`, `Ⅰ選択色変更（一覧）`, `%s 再生中♪\n⑪停止`, `　⑩範囲開始`). Zero were
+#: numeric fields, which is the failure the kana rule exists to prevent - a tag
+#: is at least as specific a signal, because a stat table does not contain one.
+_TAG = re.compile(
+    r'[\u2460-\u2473\u2160-\u2169\u3231\u2116\u2121\u3300-\u33ff]')
+
 #: Shift-JIS lead bytes for the two-byte planes this disc's text uses.
 _LEAD = set(range(0x81, 0xA0)) | set(range(0xE0, 0xFD))
 
@@ -51,10 +64,43 @@ class EbootError(Exception):
 
 
 def _decode(chunk):
+    """cp932, not `shift_jis` - the same rule `dbtbl.py` already states.
+
+    This disc writes its button prompts with the NEC row: `①`-`⑳`, `Ⅰ`-`Ⅹ`,
+    `㈱`, `№`. Python's `shift_jis` codec cannot decode any of them, so a slot
+    carrying one raised and was dropped in silence - and a button prompt is
+    exactly the kind of string that carries one.
+
+    Measured on this ELF: 465 slots with `shift_jis`, 502 with `cp932`. The 37
+    it could not see include `歩き     走り    \n①…` (the job-list stat header),
+    `⑩けってい ⑭⑮髪の色変え\n⑪もどる　 ⑬肌の色変え` and `⑫㎜  情報切替`. All three are
+    on screen in the 2026-08-29 device capture of a build whose gates were green:
+    the corpus held Korean for the string-table copies of those words, the
+    executable copies were never offered, and nothing reported a gap because a
+    slot that fails to decode is indistinguishable from a slot with no text.
+
+    The private use area is rejected for the reason `dbtbl` gives: cp932 maps
+    0xFF41.. into it, and nothing this game draws is in the PUA.
+    """
     try:
-        return chunk.decode('shift_jis')
+        text = chunk.decode('cp932')
     except UnicodeDecodeError:
         return None
+    if any('\ue000' <= c <= '\uf8ff' for c in text):
+        return None
+    # C1 and the control bytes, for the reason `dbtbl` gives: a numeric field
+    # that happens to decode is not a line, and offering one writes prose over a
+    # stat. Measured: widening the codec admitted `'\x80"\u30856'` at 0x24d6a3,
+    # which carries a kana and would otherwise have reached a translator.
+    #
+    # TAB is kept. It is layout, not a control byte that leaked: `\u6b69\u304d  \u3000\u3000\uff0b
+    # \t\t\t\u3000\u8d70\u308a` at 0x244f74 uses three of them to column the stat header, and
+    # rejecting it dropped a row this project had already been translating.
+    if any(c < ' ' and c not in '\n\t' for c in text):
+        return None
+    if any('\x7f' <= c <= '\x9f' for c in text):
+        return None
+    return text
 
 
 def data_ranges(blob):
@@ -146,7 +192,7 @@ def _strings_in(blob, lo, hi, min_len):
         raw = bytes(blob[start:i])
         if len(raw) >= min_len:
             text = _decode(raw)
-            if text and _KANA.search(text):
+            if text and (_KANA.search(text) or _TAG.search(text)):
                 out.append((start, raw, text))
         i += 1
         start = i
