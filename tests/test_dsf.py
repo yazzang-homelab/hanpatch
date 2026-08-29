@@ -213,10 +213,38 @@ def test_corpus():
 
 def _decodes(raw):
     try:
-        raw.decode('shift_jis')
+        raw.decode('cp932')
         return True
     except UnicodeDecodeError:
         return False
+
+
+def test_nec_row_records_are_not_skipped():
+    """A record must not vanish because of the codec that reads it.
+
+    `scan` walks byte by byte and only accepts a position whose bytes decode.
+    With `shift_jis` a record carrying the NEC row raised and the walk stepped
+    over it, so the record was never enumerated - and a record nobody
+    enumerates is indistinguishable from bytecode. Measured on this disc: 4,587
+    records with `shift_jis`, 4,758 with `cp932`, and the 171 difference is
+    tutorial dialogue that shipped Japanese while every gate was green.
+    """
+    lines = ['\u3231\u3092\u62bc\u3057\u3063\u3071\u306a\u3057\u3067\u8d70\u308c\u307e\u3059\u3002',
+             '\u8d70\u308a\u306a\u304c\u3089\u32a7\u3067\u30b9\u30e9\u30a4\u30c7\u30a3\u30f3\u30b0\u3067\u3059\u3002',
+             '\u32a8\u3067\u30b8\u30e3\u30f3\u30d7\u304c\u3067\u304d\u307e\u3059\u3002',
+             '\u2469\u3067\u304a\u6c17\u306b\u5165\u308a']
+    body = b''.join(record(t.encode('cp932')) for t in lines)
+    got = [t.decode('cp932') for _off, t in dsf.scan(body)]
+    case('NEC \ud589\uc744 \ub2f4\uc740 \ub808\ucf54\ub4dc\uac00 \uc804\ubd80 \uc5f4\uac70\ub41c\ub2e4', got == lines)
+
+
+def test_a_skipped_record_does_not_hide_its_neighbour():
+    # The walk resumes one byte later after a rejection, so a record that fails
+    # to decode must not swallow the record that follows it.
+    good = '\u3053\u3093\u306b\u3061\u306f'
+    body = record(b'\x80\x80\x80\x80') + record(good.encode('cp932'))
+    got = [t.decode('cp932') for _off, t in dsf.scan(body)]
+    case('\uac70\ubd80\ub41c \ub808\ucf54\ub4dc\uac00 \ub2e4\uc74c \ub808\ucf54\ub4dc\ub97c \uc0bc\ud0a4\uc9c0 \uc54a\ub294\ub2e4', good in got)
 
 
 def main():
@@ -227,6 +255,9 @@ def main():
     test_edits()
     test_damage()
     test_name_field_tail()
+    print('NEC 행')
+    test_nec_row_records_are_not_skipped()
+    test_a_skipped_record_does_not_hide_its_neighbour()
     print('corpus')
     test_corpus()
     print('\n%d passed, %d failed, %d skipped'

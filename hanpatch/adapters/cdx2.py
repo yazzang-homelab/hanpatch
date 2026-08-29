@@ -140,7 +140,16 @@ def is_operand(text, assets):
 #:
 #: A letter IS enough to make a row work: `ＳＤＥＦ－１０` becomes `마법방어-10`
 #: and `ＤＪ` becomes `디제이`, so the test is letters rather than "no kana".
-LETTERS = re.compile(r'[\u3040-\u30ff\u4e00-\u9fffA-Za-z\uff21-\uff3a\uff41-\uff5a]')
+#: `・` (U+30FB) is deliberately cut out of the katakana range. It sits in the
+#: katakana block but it is PUNCTUATION - the middle dot this game uses to write
+#: an ellipsis - so counting it as a letter made rows that hold no word at all
+#: look translatable. Measured: 11 rows, every one of them a name tag and dots
+#: (`⑨・・・`, `・・・・・・`, `・・・⑨、`). They were offered to a translator,
+#: no Korean can be produced from them, and the audit then reported
+#: `no hangul produced` on a row that never had a word in it. `ー` stays a
+#: letter: it is the vowel lengthener and only occurs inside real words.
+LETTERS = re.compile(
+    r'[\u3040-\u30fa\u30fc-\u30ff\u4e00-\u9fffA-Za-z\uff21-\uff3a\uff41-\uff5a]')
 
 
 def is_translatable(text):
@@ -411,7 +420,11 @@ class ClassicDungeonX2(adapter.Adapter):
             keys = self._record_keys(script)
             for record in script.records():
                 chunk = script.chunks[record.chunk]
-                text = record.text.decode('shift_jis')
+                # cp932, matching `dsf.scan`: a record the scanner accepted
+                # because it decodes there must not be dropped here because it
+                # does not decode with the narrower codec. The NEC row is what
+                # differs, and it is what button prompts are written with.
+                text = record.text.decode('cp932')
                 if is_operand(text, assets):
                     operands += 1
                     continue
@@ -489,7 +502,7 @@ class ClassicDungeonX2(adapter.Adapter):
             edits = {}
             for record in script.records():
                 chunk = script.chunks[record.chunk]
-                if is_operand(record.text.decode('shift_jis'), assets):
+                if is_operand(record.text.decode('cp932'), assets):
                     continue
                 key = '%s/%s' % (self._family_of(chunk),
                                  keys[(record.chunk, record.start)])

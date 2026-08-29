@@ -110,9 +110,22 @@ def scan(chunk):
 
     Records are not aligned, so this walks byte by byte and accepts a position
     only when all four things the format guarantees hold at once: the size field
-    agrees with the length field, the string is legal Shift-JIS, it holds no
-    embedded NUL, and it is terminated by one. Accepting a record skips past it,
-    so a string's own bytes cannot produce a second, overlapping match.
+    agrees with the length field, the string decodes, it holds no embedded NUL,
+    and it is terminated by one. Accepting a record skips past it, so a string's
+    own bytes cannot produce a second, overlapping match.
+
+    The decode is cp932, not `shift_jis`, for the reason `dbtbl.py` already
+    states: this disc writes button prompts with the NEC row and Python's
+    `shift_jis` codec cannot decode any of it. A record carrying `㈱`, `㊧`,
+    `㊨` or a circled number therefore RAISED and the walk stepped over it -
+    the record vanished, and a record nobody enumerates is indistinguishable
+    from bytecode.
+
+    Measured on this disc: 4,587 records with `shift_jis`, 4,758 with `cp932`.
+    The 171 it could not see are tutorial dialogue - `㈱を押しっぱなしで走れます。`,
+    `走りながら㊧でスライディングです。`, `㊨でジャンプができます。` - and 167 of them
+    carry kana. One of those lines is why a build whose gates were all green
+    still drew Japanese on the device.
     """
     out = []
     i = 0
@@ -124,7 +137,7 @@ def scan(chunk):
             text = bytes(chunk[i + 4:i + 4 + length])
             if 0 not in text:
                 try:
-                    text.decode('shift_jis')
+                    text.decode('cp932')
                 except UnicodeDecodeError:
                     i += 1
                     continue
