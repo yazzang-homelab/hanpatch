@@ -26,6 +26,7 @@ sys.path.insert(0, ROOT)
 
 from hanpatch import config                              # noqa: E402
 from hanpatch.adapters import cdx2                       # noqa: E402
+from hanpatch.platforms.psp import ldtimg                # noqa: E402
 
 PASS, FAIL = [], []
 
@@ -36,13 +37,23 @@ def case(name, ok):
 
 
 class FakeFs:
-    """Just the one thing `_graphic_surfaces` asks a PSPFS for."""
+    """What `_graphic_surfaces` asks a PSPFS for.
 
-    def __init__(self, names):
+    It reads the ORIGINAL member as well as listing names, because a replacement
+    is only usable if it keeps that member's gzip blocks where they were - a
+    container on this disc is addressed from outside itself, so a shifted block
+    crashes the game even when every decoded byte is right.
+    """
+
+    def __init__(self, names, members=None):
         self._names = tuple(names)
+        self._members = dict(members or {})
 
     def names(self):
         return self._names
+
+    def read(self, member):
+        return self._members.get(member, b'')
 
 
 class Profile:
@@ -146,6 +157,45 @@ def test_every_surface_names_a_distinct_input():
     case('표면마다 서로 다른 입력 파일을 가리킨다', len(set(names)) == len(names))
 
 
+def test_a_surface_that_moved_its_blocks_is_refused():
+    """A container addressed from outside must keep every block where it was.
+
+    Measured 2026-08-31: an unmodified `ldtimg.rebuild` of ANIME002.LDT - same
+    decoded payload in all 117 blocks, consistent header - crashed the game
+    before the title screen, reproduced twice. Splicing at the original stream
+    length passed.
+
+    The check belongs at the build, not in the tool that draws the artwork:
+    MGSQANM_ko.LDT was built with `rebuild`, moved three blocks, and SHIPPED.
+    The runtime gate passed it only because its route never opens that screen,
+    and a gate that cannot reach a screen cannot vouch for it.
+    """
+    import zlib
+
+    def container(payloads):
+        out = bytearray(b'\x00' * 16)
+        for p in payloads:
+            obj = zlib.compressobj(9, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+            out += obj.compress(p) + obj.flush()
+        return bytes(out)
+
+    a = container([b'\x11' * 4096, bytes(range(256)) * 16, b'\x33' * 4096])
+    same = container([b'\x11' * 4096, bytes(range(256)) * 16, b'\x33' * 4096])
+    case('같은 배치는 이동 0', cdx2._blocks_moved(a, same) == [])
+
+    moved = ldtimg.rebuild(a, 0, b'\x44' * 8192)
+    case('블록이 밀린 교체본은 이동을 보고한다', cdx2._blocks_moved(a, moved) != [])
+
+    spliced = ldtimg.splice(a, {1: b'\x44' * 4096})
+    case('같은 길이 스플라이스는 이동 0', cdx2._blocks_moved(a, spliced) == [])
+
+
+def test_a_container_without_gzip_blocks_is_not_guessed_at():
+    """An IMY archive is not this shape; reporting it as moved would be a lie."""
+    case('gzip 블록이 없으면 이동 없음으로 본다',
+         cdx2._blocks_moved(b'\x00' * 64, b'\x00' * 64) == [])
+
+
 def main():
     print('그래픽 표면')
     test_undeclared_surfaces_are_skipped()
@@ -155,6 +205,8 @@ def main():
     test_every_surface_maps_to_a_distinct_member()
     test_sysgra2_is_a_declared_surface()
     test_every_surface_names_a_distinct_input()
+    test_a_surface_that_moved_its_blocks_is_refused()
+    test_a_container_without_gzip_blocks_is_not_guessed_at()
     print('시스템 메뉴 제목')
     test_title_is_written_only_when_declared()
     print('\n%d passed, %d failed' % (len(PASS), len(FAIL)))

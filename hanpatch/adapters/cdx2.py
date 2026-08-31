@@ -39,6 +39,7 @@ from hanpatch.platforms.psp import dsf
 from hanpatch.platforms.psp import eboot as ebootmod
 from hanpatch.platforms.psp import font as fontmod
 from hanpatch.platforms.psp import iso9660
+from hanpatch.platforms.psp import ldtimg
 from hanpatch.platforms.psp import mpb
 from hanpatch.platforms.psp import pspfs
 from hanpatch.platforms.psp import sdt
@@ -95,6 +96,36 @@ SFO_TITLE_PROF = 'book_title_ko'
 #: work path. `build_input` falls back to the work directory so a local build,
 #: which is where these files are produced, keeps working unchanged.
 BUILD_INPUTS = 'build_inputs'
+
+
+def _blocks_moved(original, replacement):
+    """Indices of gzip blocks that no longer start where they did.
+
+    Some containers on this disc are addressed from OUTSIDE themselves, so a
+    replacement that shifts a later block is fatal even when every byte it
+    decodes to is correct. Measured 2026-08-31 on `ANIME002.LDT`: an unmodified
+    `ldtimg.rebuild` - identical decoded payload in all 117 blocks, consistent
+    header - crashed the game before the title screen with `Bad memory access
+    detected!`, reproduced twice. Splicing the same edit in at the original
+    stream length, leaving every offset alone, passed.
+
+    The check is here rather than in the tool that produces the artwork because
+    the tool is not what ships. `MGSQANM_ko.LDT` was BUILT with `rebuild`, moved
+    three blocks, and shipped - the runtime gate passed it only because its route
+    never opens that screen. A gate that cannot reach a screen cannot vouch for
+    it, so the invariant has to be checked where the file enters the build.
+
+    A container with no gzip blocks (an IMY archive, say) is not this shape and
+    is reported as unmoved rather than guessed at.
+    """
+    try:
+        before = [start for start, _end, _dec in ldtimg.blocks(original)]
+        after = [start for start, _end, _dec in ldtimg.blocks(replacement)]
+    except Exception:
+        return []
+    if not before or len(before) != len(after):
+        return list(range(min(len(before), len(after)), max(len(before), len(after))))
+    return [i for i, (a, b) in enumerate(zip(before, after)) if a != b]
 
 
 def build_input(name):
@@ -659,11 +690,20 @@ class ClassicDungeonX2(adapter.Adapter):
                 missing.append('%s: no member %s on this disc' % (name, member))
                 continue
             with open(path, 'rb') as fh:
-                out[member] = fh.read()
+                replacement = fh.read()
+            moved = _blocks_moved(fs.read(member), replacement)
+            if moved:
+                missing.append(
+                    '%s: %d gzip block(s) moved off their original offset (%s)'
+                    % (name, len(moved), ', '.join(str(i) for i in moved[:6])))
+                continue
+            out[member] = replacement
         if missing:
             raise SystemExit(
-                'declared graphic surface(s) not readable: %s. The build would '
-                'otherwise ship the original Japanese image and report success.'
+                'declared graphic surface(s) not usable: %s. The build would '
+                'otherwise ship the original Japanese image and report success, '
+                'or ship a container whose blocks moved - which crashes this '
+                'title before the title screen.'
                 % ', '.join(missing))
         if out:
             print('graphics surfaces %s' % ', '.join(sorted(out)))
