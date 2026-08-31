@@ -128,6 +128,24 @@ def test_title_is_written_only_when_declared():
              cdx2.ClassicDungeonX2._rewrite_sfo('/nonexistent.iso') is None)
 
 
+
+def test_sysgra2_is_a_declared_surface():
+    """The save-data thumbnails must travel with the other graphic surfaces.
+
+    Their blocks are 8bpp LINEAR, not swizzled. Reading them as 4bpp+swizzle
+    produced noise, and noise looks exactly like an asset with no text in it -
+    which is how they sat in the ledger as `geometry unknown` while carrying the
+    Japanese title logo.
+    """
+    case('SYSGRA2.ARC 가 그래픽 표면으로 선언돼 있다',
+         cdx2.GRAPHIC_SURFACES.get('SYSGRA2.ARC') == 'SYSGRA2_ko.ARC')
+
+
+def test_every_surface_names_a_distinct_input():
+    names = list(cdx2.GRAPHIC_SURFACES.values())
+    case('표면마다 서로 다른 입력 파일을 가리킨다', len(set(names)) == len(names))
+
+
 def main():
     print('그래픽 표면')
     test_undeclared_surfaces_are_skipped()
@@ -135,6 +153,8 @@ def main():
     test_declared_file_is_read_and_keyed_by_member()
     test_member_absent_from_the_disc_is_refused()
     test_every_surface_maps_to_a_distinct_member()
+    test_sysgra2_is_a_declared_surface()
+    test_every_surface_names_a_distinct_input()
     print('시스템 메뉴 제목')
     test_title_is_written_only_when_declared()
     print('\n%d passed, %d failed' % (len(PASS), len(FAIL)))
