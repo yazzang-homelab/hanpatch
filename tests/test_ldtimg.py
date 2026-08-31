@@ -199,24 +199,37 @@ def test_rebuild_moves_every_later_block():
     case('앞 블록은 제자리', before[0] == after[0])
 
 
-def test_a_same_length_splice_keeps_every_offset():
-    """The shape a caller must build when offsets are load-bearing."""
-    import zlib
-    # The middle member starts life as poorly-compressible data so the
-    # replacement has room to fit inside it - which is the precondition a caller
-    # has to check before choosing this shape at all.
+def test_splice_keeps_every_offset():
+    """`splice` exists because moving a block crashes an externally-addressed one."""
     blob = build([b'\x11' * 4096, bytes(range(256)) * 16, b'\x33' * 4096])
-    start, end, _dec = list(ldtimg.blocks(blob))[1]
-    obj = zlib.compressobj(9, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
-    stream = obj.compress(b'\x44' * 4096) + obj.flush()
-    case('교체본이 원본 스트림 자리에 들어간다', len(stream) <= end - start)
-    stream += b'\x00' * ((end - start) - len(stream))
-    out = bytes(bytearray(blob[:start]) + stream + bytes(blob[end:]))
-    case('길이가 보존된다', len(out) == len(blob))
-    case('모든 블록 오프셋이 보존된다',
-         [s for s, _e, _d in ldtimg.blocks(out)]
-         == [s for s, _e, _d in ldtimg.blocks(blob)])
-    case('패딩이 있어도 전 블록이 디코드된다', len(list(ldtimg.blocks(out))) == 3)
+    before = [start for start, _end, _dec in ldtimg.blocks(blob)]
+    out = ldtimg.splice(blob, {1: b'\x44' * 4096})
+    after = [start for start, _end, _dec in ldtimg.blocks(out)]
+    case('splice: 길이가 보존된다', len(out) == len(blob))
+    case('splice: 모든 블록 오프셋이 보존된다', before == after)
+    case('splice: 패딩이 있어도 전 블록이 디코드된다',
+         len(list(ldtimg.blocks(out))) == 3)
+    case('splice: 교체 블록이 새 내용을 돌려준다',
+         bytes(list(ldtimg.blocks(out))[1][2]) == b'\x44' * 4096)
+    case('splice: 손대지 않은 블록은 그대로',
+         bytes(list(ldtimg.blocks(out))[0][2]) == b'\x11' * 4096)
+
+
+def test_splice_refuses_to_overflow_its_room():
+    """Falling back to `rebuild` here would reintroduce the crash it avoids."""
+    blob = build([b'\x11' * 4096, b'\x22' * 4096, b'\x33' * 4096])
+    case('splice: 자리에 안 들어가면 거부한다',
+         raises(ldtimg.LdtImageError, ldtimg.splice, blob,
+                {1: bytes(range(256)) * 16}))
+
+
+def test_splice_can_replace_more_than_one(): 
+    blob = build([bytes(range(256)) * 16, b'\x22' * 4096,
+                  bytes(range(256)) * 16])
+    before = [start for start, _end, _dec in ldtimg.blocks(blob)]
+    out = ldtimg.splice(blob, {0: b'\xaa' * 4096, 2: b'\xbb' * 4096})
+    case('splice: 여러 블록을 한 번에 갈아도 오프셋이 보존된다',
+         before == [start for start, _end, _dec in ldtimg.blocks(out)])
 
 
 def main():
@@ -231,7 +244,9 @@ def main():
     print('rebuild')
     test_rebuild_fixes_the_header()
     test_rebuild_moves_every_later_block()
-    test_a_same_length_splice_keeps_every_offset()
+    test_splice_keeps_every_offset()
+    test_splice_refuses_to_overflow_its_room()
+    test_splice_can_replace_more_than_one()
     print('corpus')
     test_corpus_round_trip()
     print('\n%d passed, %d failed, %d skipped'

@@ -145,6 +145,50 @@ def encode_surface(pixels, stride, height, depth=4):
     return font.swizzle(packed, stride, height)
 
 
+def splice(blob, replacements, level=9):
+    """Replace members IN PLACE, keeping every member's absolute offset.
+
+    `rebuild` splices a re-encoded member in at its own length, so every later
+    member shifts by the difference. That is fine for a container the game reads
+    through its own header, and fatal for one whose blocks are addressed from
+    outside it.
+
+    Measured on Classic Dungeon X2's ANIME002.LDT (2026-08-31): an UNMODIFIED
+    rebuild - identical decoded payload in all 117 blocks, consistent header -
+    crashed the game before the title screen with `Bad memory access detected!`,
+    reproduced twice. The same edit spliced in at the original stream length,
+    leaving every offset untouched, passed the runtime gate.
+
+    So this exists for the case where offsets are load-bearing. It writes the new
+    stream over the old one and pads the remainder with zeros; `blocks` finds
+    members by scanning for the gzip magic, so the padding is skipped, and an
+    inflater stops at the end of the stream regardless of what follows.
+
+    The cost is a budget: the replacement must compress into the room the old one
+    occupied. That is a real constraint and it is raised rather than worked
+    around, because silently falling back to `rebuild` would reintroduce exactly
+    the crash this function exists to avoid.
+    """
+    found = blocks(blob)
+    out = bytearray(blob)
+    for index, decoded in sorted(replacements.items()):
+        if not 0 <= index < len(found):
+            raise LdtImageError('block %d does not exist (container holds %d)'
+                                % (index, len(found)))
+        start, end, _old = found[index]
+        obj = zlib.compressobj(level, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+        stream = obj.compress(bytes(decoded)) + obj.flush()
+        room = end - start
+        if len(stream) > room:
+            raise LdtImageError(
+                'block %d re-encodes to %d bytes and the member it replaces '
+                'occupies %d; splicing it would move every later block, which '
+                'crashes a container addressed from outside'
+                % (index, len(stream), room))
+        out[start:end] = stream + b'\x00' * (room - len(stream))
+    return bytes(out)
+
+
 def rebuild(blob, index, decoded, level=9):
     """Replace one gzip member and fix the header's payload size.
 
