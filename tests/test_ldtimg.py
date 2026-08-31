@@ -173,6 +173,52 @@ def test_corpus_round_trip():
          and ldtimg.blocks(out)[NARRATION_BLOCK][2] == decoded)
 
 
+def test_rebuild_moves_every_later_block():
+    """`rebuild` is not safe for a container whose blocks are addressed from outside.
+
+    A re-encoded member is almost never the same length as the one it replaces, so
+    every later member shifts. Measured on Classic Dungeon X2's ANIME002.LDT: an
+    UNMODIFIED rebuild - identical decoded payload in all 117 blocks, consistent
+    header - crashed the game before the title screen with `Bad memory access
+    detected!`, reproduced twice (2026-08-31). Splicing the replacement in at the
+    ORIGINAL stream length, so every block keeps its absolute offset, passed.
+
+    This test does not claim rebuild is broken. It pins the property a caller has
+    to reason about: rebuild moves things, so a caller that needs fixed offsets
+    must not use it.
+    """
+    # The replacement must COMPRESS differently, not just differ: a run of one
+    # byte encodes to the same length whatever byte it is, and a test built from
+    # two such runs passes while proving nothing.
+    payload = b'\x11' * 4096
+    blob = build([payload, b'\x22' * 4096, b'\x33' * 4096])
+    before = [start for start, _end, _dec in ldtimg.blocks(blob)]
+    out = ldtimg.rebuild(blob, 0, bytes(range(256)) * 16)
+    after = [start for start, _end, _dec in ldtimg.blocks(out)]
+    case('블록을 갈면 뒤 블록 시작이 움직인다', before[1:] != after[1:])
+    case('앞 블록은 제자리', before[0] == after[0])
+
+
+def test_a_same_length_splice_keeps_every_offset():
+    """The shape a caller must build when offsets are load-bearing."""
+    import zlib
+    # The middle member starts life as poorly-compressible data so the
+    # replacement has room to fit inside it - which is the precondition a caller
+    # has to check before choosing this shape at all.
+    blob = build([b'\x11' * 4096, bytes(range(256)) * 16, b'\x33' * 4096])
+    start, end, _dec = list(ldtimg.blocks(blob))[1]
+    obj = zlib.compressobj(9, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+    stream = obj.compress(b'\x44' * 4096) + obj.flush()
+    case('교체본이 원본 스트림 자리에 들어간다', len(stream) <= end - start)
+    stream += b'\x00' * ((end - start) - len(stream))
+    out = bytes(bytearray(blob[:start]) + stream + bytes(blob[end:]))
+    case('길이가 보존된다', len(out) == len(blob))
+    case('모든 블록 오프셋이 보존된다',
+         [s for s, _e, _d in ldtimg.blocks(out)]
+         == [s for s, _e, _d in ldtimg.blocks(blob)])
+    case('패딩이 있어도 전 블록이 디코드된다', len(list(ldtimg.blocks(out))) == 3)
+
+
 def main():
     print('header')
     test_header()
@@ -184,6 +230,8 @@ def main():
     test_surface_involution()
     print('rebuild')
     test_rebuild_fixes_the_header()
+    test_rebuild_moves_every_later_block()
+    test_a_same_length_splice_keeps_every_offset()
     print('corpus')
     test_corpus_round_trip()
     print('\n%d passed, %d failed, %d skipped'

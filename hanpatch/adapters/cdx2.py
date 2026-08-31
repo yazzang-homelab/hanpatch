@@ -77,6 +77,7 @@ GRAPHIC_SURFACES = {
     # why a 4bpp+swizzle read produced noise and the ledger carried them as
     # `geometry unknown` - a wrong decode looks like an asset with no text in it.
     'SYSGRA2.ARC': 'SYSGRA2_ko.ARC',
+    'ANIME002.LDT': 'ANIME002_ko.LDT',
 }
 
 #: The title the SYSTEM MENU shows, which lives outside the game archive: a build
