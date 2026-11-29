@@ -92,6 +92,19 @@ got, problems = josa.after_tags('%s였다')
 case('a particle with no both-forms rendering is refused, not invented',
      got == '%s였다' and any('reword' in p for p in problems))
 
+# The vocative `여`/`이여` agrees with the name like any other particle. It was
+# missing from PAIRS, so `{NAME}여,` passed this gate untouched and unreported.
+# Measured on ALttP 3DS, 2026-11-30: 5 of 397 messages opened `{NAME}여,` for a
+# name typed in Latin letters, beside 6 `{NAME}야` occurrences the gate did see.
+project(movable_tags=['{NAME}'])
+for written in ('{NAME}여, 사하스라라일세.', '{NAME}이여, 일어나라.'):
+    got, problems = josa.after_tags(written)
+    case('vocative %r is refused for rewording' % written,
+         got == written and any('reword' in p for p in problems))
+case('a fixed name still takes the agreeing vocative',
+     josa.fix_after('가논여, 오라', {'가논'})[0] == '가논이여, 오라'
+     and josa.fix_after('젤다이여, 오라', {'젤다'})[0] == '젤다여, 오라')
+
 if FAIL:
     print()
     for f in FAIL:
