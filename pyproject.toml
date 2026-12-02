@@ -23,3 +23,6 @@ hanpatch = "hanpatch.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["hanpatch*"]
+
+[tool.setuptools.package-data]
+hanpatch = ["ghidra_scripts/*.java"]

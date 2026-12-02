@@ -184,12 +184,13 @@ def _adapter_metrics(blob):
     `Adapter.font_metrics`. Without this the layout gate reported "no font to
     measure against" for such a title, which reads as a missing profile entry
     rather than as the core being coupled to one platform's format.
+
+    Errors from the adapter propagate: a reader that rejects the packed font
+    is reporting corruption, and hiding that behind the BCFNT fallback would
+    misreport it as an unsupported format.
     """
-    try:
-        from hanpatch import adapter as _adapter
-        return _adapter.project_adapter().font_metrics(blob)
-    except Exception:
-        return None
+    from hanpatch import adapter as _adapter
+    return _adapter.project_adapter().font_metrics(blob)
 
 
 def font(path=None, ko=None):
@@ -210,7 +211,8 @@ def font(path=None, ko=None):
             if c and os.path.exists(c):
                 with open(c, 'rb') as fh:
                     blob = fh.read()
-                _font = _adapter_metrics(blob) or Bcfnt(blob)
+                metrics = _adapter_metrics(blob)
+                _font = Bcfnt(blob) if metrics is None else metrics
                 return _font
         raise SystemExit('no font to measure against; set font_src/font_out '
                          'in the title profile')

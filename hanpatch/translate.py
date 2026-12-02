@@ -764,11 +764,10 @@ def _in_font(ch):
                 f'glyph authority incomplete: found {paths}, need {targets}. '
                 'Run hanpatch fonts.')
         from hanpatch import adapter as _adapter
-        supplied = None
-        try:
-            supplied = _adapter.project_adapter().font_coverage(paths)
-        except Exception:
-            supplied = None
+        # Adapter errors propagate: a reader that rejects the built font is
+        # reporting corruption, and falling back to the BCFNT reader here
+        # would misreport it as an unsupported format.
+        supplied = _adapter.project_adapter().font_coverage(paths)
         if supplied is not None:
             # set the cache and fall through to the membership test below.
             # Returning the set here instead made `_in_font` answer with a
@@ -784,7 +783,8 @@ def _in_font(ch):
         from hanpatch.platforms.threeds.bcfnt import Bcfnt
         sets = []
         for p in paths:
-            f = Bcfnt(open(p, 'rb').read())
+            with open(p, 'rb') as font_file:
+                f = Bcfnt(font_file.read())
             cov = set()
             for s0, e0, mt, payload in f.cmap:
                 if mt == 0:

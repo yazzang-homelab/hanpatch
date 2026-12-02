@@ -911,7 +911,7 @@ _jp = jp_probe(
     # These two cases are about term matching only, so measurement is stubbed for
     # exactly their duration; the real layout gates run in corpus mode.
     "_fits = wrap.fits\n"
-    "wrap.fits = lambda en, ko, kind='default', group=None: (ko, [])\n"
+    "wrap.fits = lambda en, ko, kind='default', group=None, preserve_layout=False: (ko, [])\n"
     "_, ptag = tr.check(split_tag, '옛날에 영웅이<color=red>가<color=default> 있었다.', sub_tag)\n"
     "_, pnl = tr.check(split_nl, '옛날에 영웅이\\n있었다.', sub_nl)\n"
     "wrap.fits = _fits\n"
@@ -1752,11 +1752,12 @@ from hanpatch import providers as _prov  # noqa: E402
 
 # The rotator rule is narrowed, not dropped. Every FREE endpoint is still a loopback
 # rotator that owns its own credentials - that is what keeps budgets, retries and vendor
-# compatibility patches in one place. A PAID lane is the single exception and it is defined
-# by carrying a key variable, so the two properties are checked as a partition: an endpoint
-# either goes through a local rotator with no key here, or it is a declared paid lane. What
-# must never happen is a keyed upstream that a registry role or a default pool can reach by
-# accident, so that is asserted separately below.
+# compatibility patches in one place. A KEYED lane is the exception: either a paid
+# upstream (`a6`) or a remote rotator that authorises callers itself (the OCI hub, which
+# holds the ChatGPT seats and rotates them). The two properties are checked as a
+# partition: an endpoint either goes through a local rotator with no key here, or it is a
+# declared keyed lane. What must never happen is a keyed upstream that a registry role or
+# a default pool can reach by accident, so that is asserted separately below.
 _PAID = {n for n, (_b, k, _r) in _prov.ENDPOINTS.items() if k is not None}
 case('every unkeyed provider endpoint is a loopback rotator, never an upstream',
      all(b.startswith('http://127.0.0.1:')
@@ -1777,6 +1778,59 @@ case('every pinned fallback spec names a configured endpoint',
 case('no pinned fallback spec is a known-dead or paid-slug model',
      not any(m in s for s in _prov.DEFAULT_MODELS for m in (
          'qwen3.5-397b', 'kimi-k2.6', 'glm-5.2', 'deepseek-v4-pro')))
+
+# Subscription lanes are a THIRD kind, and the kind is carried by a set rather than by
+# the key column: `webgpt` is keyless, `oci` is keyed, both draw on a flat allowance.
+# Getting the kind wrong in either direction misreports what a run spends - a hub lane
+# reported as "bills per token" invents an invoice, and one admitted by role would put
+# corpus volume on a weekly allowance nobody chose to spend.
+case('every subscription endpoint is a configured endpoint',
+     all(n in _prov.ENDPOINTS for n in _prov.SUBSCRIPTION_ENDPOINTS))
+case('the OCI hub is a subscription lane, not a free rotator',
+     'oci' in _prov.SUBSCRIPTION_ENDPOINTS and _prov.ENDPOINTS['oci'][1] is not None)
+case('a subscription lane is never in the pinned fallback specs',
+     not any(s.split(':', 1)[0] in _prov.SUBSCRIPTION_ENDPOINTS
+             for s in _prov.DEFAULT_MODELS))
+
+
+class _IdOnly:
+    def __init__(self, i):
+        self.id = i
+
+
+_kinds = [_IdOnly('oci:gpt-6-astra'), _IdOnly('a6:deepseek-v4-flash'),
+          _IdOnly('groq:openai/gpt-oss-120b'), _IdOnly('webgpt:gpt-5.6-luna')]
+case('metered() reports the paid lane and not the subscription lanes',
+     [p.id for p in _prov.metered(_kinds)] == ['a6:deepseek-v4-flash'])
+case('subscription() reports both subscription lanes and nothing else',
+     [p.id for p in _prov.subscription(_kinds)] == ['oci:gpt-6-astra', 'webgpt:gpt-5.6-luna'])
+case('the all alias carries one path onto the team seats, not two',
+     'oci:gpt-5.6-luna' in _prov.POOL_ALIASES['all']
+     and not any(s.startswith(('codex2', 'codex3', 'codex4', 'codex5'))
+                 for s in _prov.POOL_ALIASES['all']))
+case('the oci alias expands to hub specs only',
+     all(s.startswith('oci:') for s in _prov.expand_aliases(['oci'])))
+
+# The hub's 429 body outranks its Retry-After header. Measured 2026-09-11: an exhausted
+# weekly allowance arrives as "The usage limit has been reached" with `Retry-After: 2`,
+# and honouring the 2 produced 104 recorded 429s against a wall that stands for days.
+_hub_hdr = {'Retry-After': '2'}
+case('an exhausted-allowance 429 parks for the subscription park, not the header',
+     _prov._retry_after(_hub_hdr, '{"error":{"message":"The usage limit has been reached"}}')
+     == _prov.SUBSCRIPTION_EXHAUSTED_PARK_S)
+case('a hub cooldown 429 parks until the deadline it names',
+     abs(_prov._retry_after(
+         _hub_hdr,
+         'Selected Codex account (account-…7165) shared native quota is cooling down '
+         'until 2026-09-11T02:05:07.983Z (source: reset-derived).',
+         now=1789092000.0) - (1789092307.0 - 1789092000.0)) < 1.0)
+case('a hub cooldown that has already passed parks for at least a second',
+     _prov._retry_after(_hub_hdr, 'cooling down until 2026-09-11T02:05:07Z',
+                        now=1789099999.0) == 1.0)
+case('an ordinary 429 still reads the header first',
+     _prov._retry_after({'Retry-After': '34'}, 'retry in 5s') == 34.0)
+case('an ordinary 429 with no header still reads the rotator body',
+     _prov._retry_after({}, 'all 4 Groq key(s) are parked; retry in 34s') == 34.0)
 
 # The registry is the SSOT. Absent means fall back; malformed must be loud,
 # because a corrupt SSOT read as "no models" is indistinguishable from a
@@ -2161,7 +2215,7 @@ def _oscillating_check():
     _real_once = tr._check_once
     flip = {'n': 0}
 
-    def once(en, ko, gl, kind='default', group=None):
+    def once(en, ko, gl, kind='default', group=None, key=None):
         flip['n'] += 1
         return ('a' if ko == 'b' else 'b'), []
 

@@ -104,6 +104,19 @@ RETIRED_JUDGES = ['agy:gemini-3.6-flash']
 # it runs on. On this corpus luna produced 31.3% of the pairs, so every luna
 # account together can only reach the other 68.7%.
 LUNA_JUDGES = ['a6:gpt-5.6-luna']
+# Third-party relays on the OCI OpenCodex hub's `b-ai/*` owner: DeepSeek, Qwen and GLM,
+# three vendors the panel otherwise lacks and none of them a Claude (Claudes are not
+# admitted to this panel - see `reserved`). Screened 2026-09-21 on a fixed synthetic
+# 4-row fixture, 3 repeats each (gta-advance-kr/work/bai-screen.json): 9/9 calls returned
+# 4 usable rows, the served model matched the request (owner prefix stripped, which
+# `providers.Provider.chat` enforces fail-closed), and the seeded polarity and count
+# defects were caught in all 3 repeats. That is a CONTRACT screen, not a quality claim.
+# Runtime admission is explicit only: `--models`/`HANPATCH_QA_MODELS` must name them.
+# They are not in CHEAP_QA_JUDGES and not in LEGACY_JUDGES, so neither the default pool
+# nor `live_panel`'s widening ever reaches a subscription allowance on its own.
+BAI_JUDGES = ['oci:b-ai/deepseek-v4.1-flash',
+              'oci:b-ai/qwen3.8-flash',
+              'oci:b-ai/glm-5.3-flash']
 
 LEGACY_JUDGES = ['opencode:nemotron-3-ultra-free',
                  'nimproxy:deepseek-ai/deepseek-v4-pro',
@@ -417,7 +430,7 @@ def lane_model(lane_id):
 # is only sound because no verdict names them; a lane that had recorded one would have to stay
 # an accepted identity, or the gate would reject its own history as `unknown judge`.
 JUDGES = [s for s in (claude_judges() + GATEWAY_JUDGES + codex_judges()
-                      + LUNA_JUDGES + LEGACY_JUDGES + RETIRED_JUDGES)
+                      + LUNA_JUDGES + BAI_JUDGES + LEGACY_JUDGES + RETIRED_JUDGES)
           if s not in REVOKED_GATEWAY_LANES]
 
 

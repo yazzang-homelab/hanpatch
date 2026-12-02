@@ -28,6 +28,16 @@ writer's own idea of the output can only confirm the writer agrees with itself.
 Intervals are half-open, `[offset, offset+length)`. Preconditions are exact:
 either the literal bytes or their SHA-256, never a wildcard, because a plan that
 can match anything cannot prove it matched the right thing.
+
+A plan may additionally declare one **append**: the final artifact is exactly
+`append.final_length` bytes, the original `[0, source_length)` prefix obeys the
+four rules above unchanged, and the whole suffix `[source_length, final_length)`
+- payload, alignment gaps and every filler byte - is owned by `append.owner` and
+must match one exact expectation (literal hex or SHA-256). New bytes have no
+original-byte precondition, so they get a separate final-content obligation
+instead of a fictitious padded source. The append never relaxes ordinary writes:
+those stay wholly inside the raw source, and the source itself is verified as
+read, never mirrored, normalised or zero-padded to the expected size.
 """
 
 from __future__ import annotations
@@ -46,6 +56,15 @@ PROTECTED_REGION = 'protected-region-write'
 UNREGISTERED_DIFF = 'unregistered-final-diff'
 MALFORMED_PLAN = 'malformed-plan'
 LENGTH_CHANGED = 'artifact-length-changed'
+APPENDED_CONTENT_MISMATCH = 'appended-content-mismatch'
+
+_SHA256_HEX_LEN = 64
+_HEX_DIGITS = frozenset('0123456789abcdef')
+
+
+def _is_sha256_hex(value):
+    return (isinstance(value, str) and len(value) == _SHA256_HEX_LEN
+            and set(value) <= _HEX_DIGITS)
 
 
 class PlanError(ValueError):
@@ -169,15 +188,115 @@ class ProtectedRegion:
                 'reason': self.reason}
 
 
+class AppendDeclaration:
+    """Ownership of every byte from the source end up to `final_length`.
+
+    The suffix starts implicitly at the plan's `source_length`; there is no
+    offset, insertion point, relocation or second chunk. Exactly one expectation
+    is required: the literal suffix (`expected_hex`) or its SHA-256
+    (`expected_sha256`). The digest form covers the whole suffix including
+    filler, so a large allocation is authenticated without serialising it.
+    """
+
+    __slots__ = ('final_length', 'owner', 'expected_sha256', 'expected_hex')
+
+    def __init__(self, final_length, owner, expected_sha256=None,
+                 expected_hex=None):
+        if (not isinstance(final_length, int) or isinstance(final_length, bool)
+                or final_length <= 0):
+            raise PlanError('append final_length must be a positive int; got %r'
+                            % (final_length,))
+        if not isinstance(owner, str) or not owner.strip():
+            raise PlanError('an append needs a non-blank owner; got %r' % (owner,))
+        if (expected_sha256 is None) == (expected_hex is None):
+            raise PlanError(
+                'append %s must declare exactly one of expected_sha256 or '
+                'expected_hex' % owner)
+        if expected_sha256 is not None and not _is_sha256_hex(expected_sha256):
+            raise PlanError('append expected_sha256 for %s must be 64 lowercase '
+                            'hex digits; got %r' % (owner, expected_sha256))
+        if expected_hex is not None:
+            if not isinstance(expected_hex, str):
+                raise PlanError('append expected_hex for %s must be a string'
+                                % owner)
+            try:
+                bytes.fromhex(expected_hex)
+            except ValueError as err:
+                raise PlanError('append expected_hex for %s is not hex: %s'
+                                % (owner, err))
+        self.final_length = final_length
+        self.owner = owner
+        self.expected_sha256 = expected_sha256
+        self.expected_hex = expected_hex
+
+    def suffix_length(self, source_length):
+        return self.final_length - source_length
+
+    def matches_suffix(self, suffix):
+        if self.expected_hex is not None:
+            expected = bytes.fromhex(self.expected_hex)
+            if suffix != expected:
+                return False, ('expected suffix %s..., found %s...'
+                               % (expected[:16].hex(), suffix[:16].hex()))
+            return True, None
+        actual = _sha256(suffix)
+        if actual != self.expected_sha256:
+            return False, ('expected suffix sha256 %s, found %s'
+                           % (self.expected_sha256, actual))
+        return True, None
+
+    def as_dict(self):
+        out = {'final_length': self.final_length, 'owner': self.owner}
+        if self.expected_hex is not None:
+            out['expected_hex'] = self.expected_hex
+        if self.expected_sha256 is not None:
+            out['expected_sha256'] = self.expected_sha256
+        return out
+
+
 class WritePlan:
     """The declared write surface for one build."""
 
     def __init__(self, writes=(), protected=(), source_sha256=None,
-                 source_length=None):
+                 source_length=None, append=None):
         self.writes = list(writes)
         self.protected = list(protected)
         self.source_sha256 = source_sha256
         self.source_length = source_length
+        self.append = append
+        if append is not None:
+            self._check_append()
+
+    def _check_append(self):
+        """An append is only meaningful against an exactly pinned source.
+
+        Without an exact source length there is no suffix start; without an
+        exact source digest the prefix ownership proof rests on nothing.
+        """
+        app = self.append
+        if not isinstance(app, AppendDeclaration):
+            raise PlanError('append must be an AppendDeclaration; got %s'
+                            % type(app).__name__)
+        if (not isinstance(self.source_length, int)
+                or isinstance(self.source_length, bool)
+                or self.source_length < 0):
+            raise PlanError('a plan with an append needs a non-negative int '
+                            'source_length; got %r' % (self.source_length,))
+        if not _is_sha256_hex(self.source_sha256):
+            raise PlanError('a plan with an append needs an exact source_sha256; '
+                            'got %r' % (self.source_sha256,))
+        if app.final_length <= self.source_length:
+            raise PlanError(
+                'append final_length %d must be strictly greater than '
+                'source_length %d' % (app.final_length, self.source_length))
+        if app.expected_hex is not None:
+            literal = len(bytes.fromhex(app.expected_hex))
+            if literal != app.suffix_length(self.source_length):
+                raise PlanError(
+                    'append expected_hex for %s is %d bytes but the suffix '
+                    '[0x%x, 0x%x) is %d bytes'
+                    % (app.owner, literal, self.source_length, app.final_length,
+                       app.suffix_length(self.source_length)))
 
     # -- construction ----------------------------------------------------
 
@@ -189,15 +308,24 @@ class WritePlan:
         if version != SCHEMA_VERSION:
             raise PlanError('write plan schemaVersion must be %d; got %r'
                             % (SCHEMA_VERSION, version))
+        _expect_keys(doc, ('schemaVersion',),
+                     ('source_sha256', 'source_length', 'writes', 'protected',
+                      'append'))
         writes = [WriteEntry(**_expect_keys(w, ('offset', 'length', 'owner'),
                                             ('original_sha256', 'original_hex')))
                   for w in doc.get('writes', [])]
         protected = [ProtectedRegion(**_expect_keys(p, ('offset', 'length',
                                                         'reason'), ()))
                      for p in doc.get('protected', [])]
+        append = doc.get('append')
+        if append is not None:
+            append = AppendDeclaration(**_expect_keys(
+                append, ('final_length', 'owner'),
+                ('expected_sha256', 'expected_hex')))
         return cls(writes=writes, protected=protected,
                    source_sha256=doc.get('source_sha256'),
-                   source_length=doc.get('source_length'))
+                   source_length=doc.get('source_length'),
+                   append=append)
 
     @classmethod
     def load(cls, path):
@@ -211,13 +339,16 @@ class WritePlan:
         return cls.from_dict(config.load_object(path, 'the write plan'))
 
     def as_dict(self):
-        return {
+        out = {
             'schemaVersion': SCHEMA_VERSION,
             'source_sha256': self.source_sha256,
             'source_length': self.source_length,
             'writes': [w.as_dict() for w in self.writes],
             'protected': [p.as_dict() for p in self.protected],
         }
+        if self.append is not None:
+            out['append'] = self.append.as_dict()
+        return out
 
     def save(self, path):
         """Atomic replace: a torn plan still parses, which makes it worse than none."""
@@ -295,6 +426,20 @@ class WritePlan:
                         'write %r lands in a protected span [0x%x, 0x%x): %s'
                         % (w.owner, region.offset, region.end, region.reason),
                         offset=start, length=stop - start, owner=w.owner))
+
+        if self.append is not None:
+            # The suffix is a write like any other for protection purposes; a
+            # protected span declared beyond the original EOF is honoured too.
+            app = self.append
+            for region in self.protected:
+                start = max(self.source_length, region.offset)
+                stop = min(app.final_length, region.end)
+                if start < stop:
+                    findings.append(Finding(
+                        PROTECTED_REGION,
+                        'append %r lands in a protected span [0x%x, 0x%x): %s'
+                        % (app.owner, region.offset, region.end, region.reason),
+                        offset=start, length=stop - start, owner=app.owner))
         return findings
 
     def verify_final(self, source, final):
@@ -306,15 +451,45 @@ class WritePlan:
         """
         findings = []
 
-        if len(source) != len(final):
-            # A length change moves every later offset, so byte-for-byte
-            # comparison would report noise. Refuse plainly instead.
+        if self.append is None:
+            if len(source) != len(final):
+                # A length change moves every later offset, so byte-for-byte
+                # comparison would report noise. Refuse plainly instead.
+                findings.append(Finding(
+                    LENGTH_CHANGED,
+                    'final artifact is %d bytes; the source was %d. This plan '
+                    'declares in-place writes only.' % (len(final), len(source))))
+                return findings
+            return self._diff_prefix(source, final, findings)
+
+        app = self.append
+        if len(source) != self.source_length:
+            # The suffix start is the pinned source length. A source of another
+            # size cannot anchor the prefix/suffix split, so nothing below is
+            # comparable.
+            findings.append(Finding(
+                WRONG_ORIGINAL,
+                'source is %d bytes; the append plan was built against %d'
+                % (len(source), self.source_length)))
+            return findings
+        if len(final) != app.final_length:
             findings.append(Finding(
                 LENGTH_CHANGED,
-                'final artifact is %d bytes; the source was %d. This plan format '
-                'describes in-place writes only.' % (len(final), len(source))))
+                'final artifact is %d bytes; the plan appends to exactly %d '
+                '(source %d)' % (len(final), app.final_length, len(source))))
             return findings
 
+        self._diff_prefix(source, final, findings)
+        ok, detail = app.matches_suffix(final[len(source):])
+        if not ok:
+            findings.append(Finding(
+                APPENDED_CONTENT_MISMATCH, detail,
+                offset=len(source), length=app.suffix_length(len(source)),
+                owner=app.owner))
+        return findings
+
+    def _diff_prefix(self, source, final, findings):
+        """Original-offset ownership over `[0, len(source))`."""
         index = 0
         size = len(source)
         while index < size:
@@ -358,12 +533,14 @@ def _expect_keys(obj, required, optional):
     return {k: obj[k] for k in obj}
 
 
-def plan_from_writes(source, writes, protected=()):
+def plan_from_writes(source, writes, protected=(), append=None):
     """Build a plan whose preconditions are read from the real source.
 
     Convenience for callers that know their spans. Preconditions come from the
     source bytes themselves, so an entry can never disagree with the input the
-    plan was built against.
+    plan was built against. An explicit `append` declaration is forwarded as
+    given; the source identity it is checked against is still derived from the
+    raw bytes, never from the declaration.
     """
     entries = []
     for offset, length, owner in writes:
@@ -376,4 +553,5 @@ def plan_from_writes(source, writes, protected=()):
     regions = [ProtectedRegion(offset=o, length=l, reason=r)
                for o, l, r in protected]
     return WritePlan(writes=entries, protected=regions,
-                     source_sha256=_sha256(source), source_length=len(source))
+                     source_sha256=_sha256(source), source_length=len(source),
+                     append=append)

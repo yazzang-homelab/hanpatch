@@ -100,6 +100,16 @@ class Adapter(abc.ABC):
         in a protected span, and the built artifact differs only inside declared
         regions.
 
+        By default the plan describes in-place writes: the built artifact must
+        be exactly the source length. A plan may additionally carry one
+        `expected_write.AppendDeclaration`, in which case the artifact must be
+        exactly `final_length` bytes, the original prefix obeys the same
+        ownership rules, and the whole suffix (payload, alignment and filler)
+        is authenticated against the declared hash or literal. The adapter must
+        compute that expectation deterministically before injection; the
+        pipeline never derives it from the output it reads back. An append
+        never lets an ordinary write cross the source end.
+
         Default None. A title that has not declared its write surface is simply
         not checked this way - the pipeline records that it was not, rather than
         reporting a guarantee it never obtained.

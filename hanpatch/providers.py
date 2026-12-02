@@ -160,6 +160,14 @@ class Provider:
             # `reasoning_effort=none` returned valid JSON in 77 completion tokens.
             # The reseller charges reasoning at its full $1/M output rate.
             payload['reasoning_effort'] = 'none'
+        if self.name == 'oci':
+            # The hub defaults every OpenAI model to `medium`. `low` is what
+            # CodexProvider measured for translation on the same models: `none`
+            # returned 1 of 8 strings on one account, `low` returned 24 of 24 with
+            # every line count intact, one second slower. The hub forwards the
+            # field to non-OpenAI owners too (verified on cursor/* and
+            # google-antigravity/*), so it is set for the whole endpoint.
+            payload['reasoning_effort'] = 'low'
         if self.name == 'openrouter' and self.model == 'stealth/ox-alpha':
             # This endpoint refuses to have reasoning turned off ({"enabled": false}
             # answers HTTP 400 "Reasoning is mandatory for this endpoint"), and its
@@ -174,8 +182,12 @@ class Provider:
                    'Accept': 'application/json'}
         if self.key:
             headers['Authorization'] = f'Bearer {self.key}'
+        # UTF-8 bytes, not `\uXXXX` escapes: the messages are Korean and Japanese, and
+        # the escaped form is 6 bytes per character on the wire for the same JSON value.
+        # Protocol semantics are unchanged - both spellings decode to the same object.
         req = urllib.request.Request(f'{self.base}/chat/completions',
-                                     data=json.dumps(payload).encode(), headers=headers)
+                                     data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+                                     headers=headers)
         self.calls += 1
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
@@ -197,12 +209,53 @@ class Provider:
             self.errors += 1
             note_error(self, f'{type(e).__name__}: {e}')
             raise RuntimeError(f'{self.id} {type(e).__name__}: {e}') from None
+        if self.name == 'oci' and self.model.startswith('b-ai/'):
+            # The hub's `b-ai/*` owner relays third-party models, and a verdict is only
+            # evidence if the model that answered is the model the judge identity names.
+            # Screened 2026-09-21 (gta-advance-kr/work/bai-screen.json, 9 calls): the hub
+            # echoes `body.model` with the owner prefix stripped (`deepseek-v4.1-flash` for
+            # `b-ai/deepseek-v4.1-flash`), so exactly two spellings are accepted - the full
+            # requested id and the bare one. No case folding, no snapshot suffixes, no
+            # other alias: a served mismatch is a hard failure BEFORE the content is read,
+            # never a silent relabel of the provenance.
+            served = body.get('model') if isinstance(body, dict) else None
+            if not isinstance(served, str) or served not in (
+                    self.model, self.model[len('b-ai/'):]):
+                self.errors += 1
+                note_error(self, f'served model mismatch: {served!r}')
+                raise RuntimeError(
+                    f'{self.id} served model mismatch: requested {self.model!r}, '
+                    f'response names {served!r}; verdict refused')
         _account(self.name, self.model, body.get('usage'))
         if 'error' in body and 'choices' not in body:
             self.errors += 1
             note_error(self, str(body['error'])[:200])
             raise RuntimeError(f'{self.id} error: {str(body["error"])[:300]}')
-        msg = body['choices'][0]['message']
+        choice = body['choices'][0]
+        msg = choice['message']
+        if self.name == 'oci' and self.model.startswith('b-ai/'):
+            # These relays return `reasoning_content` (the screen recorded 125 reasoning
+            # tokens per call), and the generic fallback below would hand a scratchpad
+            # back as the answer when `content` is empty. For a judge that is a verdict
+            # invented from a model's notes. So: `content` must be a non-empty string,
+            # `reasoning_content` is never read, and a `finish_reason` of `length` is a
+            # refusal even when `content` holds text - a truncated verdict batch maps ids
+            # wrongly or not at all, and is billed against the allowance either way.
+            content = msg.get('content')
+            finish = choice.get('finish_reason')
+            if finish == 'length':
+                self.errors += 1
+                note_error(self, 'truncated: finish_reason=length')
+                raise RuntimeError(f'{self.id} truncated reply (finish_reason=length); '
+                                   f'verdict refused')
+            if not isinstance(content, str) or not content.strip():
+                self.errors += 1
+                note_error(self, f'no usable content ({type(content).__name__}); '
+                                 f'reasoning_content is not an answer')
+                raise RuntimeError(f'{self.id} returned no content (reasoning_content is '
+                                   f'not accepted as an answer); verdict refused')
+            note_ok(self)
+            return content
         text = msg.get('content') or msg.get('reasoning_content') or ''
         # An empty 200 is a failure, not a success: it is what a thinking model
         # returns when the budget was spent before the answer started, and
@@ -316,6 +369,42 @@ ENDPOINTS = {
     # the whole endpoint, so a higher number here would queue jobs the bridge then
     # rejects. It reports zero usage tokens, so no cost can be derived from a response.
     'webgpt':     ('http://127.0.0.1:8776/v1', None, 4),
+    # The OCI OpenCodex hub: `@bitkyc08/opencodex` running as `opencodex-proxy.service`
+    # on the Oracle Cloud VM `oci-opencodex` (Tailscale 100.82.98.80, port 10100). It IS
+    # a rotator, just not a loopback one - it owns the ChatGPT OAuth credentials for the
+    # four team seats (the same identities as /root/.codex-accounts/2..5; codex1, the
+    # Pro account, is NOT in its pool) and does the account selection itself. Read from
+    # the hub's config.json and src/codex/routing.ts on 2026-09-11:
+    #   accountPoolStrategy=round-robin  (alternatives: quota = lowest-usage, fill-first)
+    #   codexAccountPriorities           two seats at +2, one at 0, one at -1: the pool
+    #                                    stays on the highest tier that still has
+    #                                    headroom and only descends when it drains
+    #   autoSwitchThreshold=80           an account past 80% of its window is skipped
+    #                                    for new sessions while a cooler one exists
+    #   429 -> cooldown + same-request retry on an alternate seat; Retry-After honoured
+    # The usage ledger confirms it: 09-08 carried 10,001 calls on the two +2 seats, and
+    # when they crossed the threshold on 09-09 the 0 and -1 seats took the traffic.
+    #
+    # SUBSCRIPTION, like `webgpt`: nothing bills per token, but the ChatGPT weekly
+    # allowance is finite and all four seats reached 100% of it on 2026-09-10 after
+    # 14,534 gpt-6-astra calls (2.07B tokens, mostly cached prompt) in four days. The
+    # hub then answers 429 "The usage limit has been reached" with `Retry-After: 2`,
+    # which is a lie about a wall that stands until the weekly reset - see
+    # `_retry_after`, which parks the lane for `SUBSCRIPTION_EXHAUSTED_PARK_S` instead.
+    #
+    # Keyed on purpose: the hub's own API key (`ocx` dashboard, key name gjc-pve1) is
+    # what authorises a caller, and carrying a key variable is also what keeps this lane
+    # out of by-role admission - the registry describes free tiers, and a corpus-scale
+    # default pool must never land on a subscription allowance nobody chose to spend.
+    #
+    # rpm and concurrency below are UNMEASURED on the OpenAI seats: the pool was at 100%
+    # weekly usage when this lane was written (reset 2026-09-15 10:41-12:17 KST). The
+    # transport was verified through the same hub on `cursor/gpt-5.6-luna` (4.8s) and
+    # `google-antigravity/gemini-3.8-flash` (3.6s): chat/completions with
+    # response_format, temperature, max_tokens and reasoning_effort all accepted.
+    # `gpt-5.3-codex-spark` is advertised by the hub and refused upstream (HTTP 400 "not
+    # supported when using Codex with a ChatGPT account"), so do not pin it.
+    'oci':        ('http://100.82.98.80:10100/v1', 'OCI_OPENCODEX_API_KEY', 40),
 }
 
 
@@ -505,6 +594,14 @@ def registry_models(role='batch_translation', path=None, states=('ok',)):
         # compromise, and admitting it would put bulk volume on a metered lane
         # without a caller ever asking for it.
         if ENDPOINTS[endpoint][1]:
+            continue
+        # A SUBSCRIPTION endpoint may be keyless (`webgpt`), so the paid-endpoint
+        # rule above does not catch it, and by-role admission is the wrong door for
+        # one anyway: its budget is an included-usage allowance that no response
+        # reports, so a flood is invisible until the allowance is gone. The OCI hub
+        # made that concrete - four seats at 100% of the week after four days.
+        # These endpoints stay reachable, but only when a caller NAMES them.
+        if endpoint in SUBSCRIPTION_ENDPOINTS:
             continue
         out.append(spec)
     return out
@@ -750,16 +847,42 @@ def make(spec, **kw):
 
 
 _RETRY_RE = re.compile(r'retry in ([0-9]+(?:\.[0-9]+)?)s')
+# The OpenCodex hub's two 429 phrasings. The first is the ChatGPT weekly (or 5-hour)
+# allowance, exhausted; the hub sends it with `Retry-After: 2`, and honouring that
+# number turned into 104 recorded 429s on a wall that stands for days. The second is
+# the hub's own per-account cooldown and names the instant it ends.
+_EXHAUSTED_RE = re.compile(r'usage limit has been reached', re.I)
+_COOLDOWN_UNTIL_RE = re.compile(
+    r'cooling down until (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z')
+# How long to park a subscription lane whose allowance is gone. Not the time to the
+# reset - the response does not carry it - but long enough that a run on `all` finishes
+# on its other lanes instead of spending a timeout on this one every few seconds, and
+# short enough that a lane recovers within the hour after the weekly window turns over.
+SUBSCRIPTION_EXHAUSTED_PARK_S = float(
+    os.environ.get('HANPATCH_SUBSCRIPTION_EXHAUSTED_PARK_S', '1800'))
 
 
-def _retry_after(headers, detail, default=20.0):
+def _retry_after(headers, detail, default=20.0, now=None):
     """How long a 429 says to wait, from the header or the rotator's own message.
 
     The local rotators phrase it in the body ('all 4 Groq key(s) are parked; retry in
     34s') and some also send Retry-After. Reading both means a park is honoured whichever
     form it arrives in, and the default is deliberately not zero - a 429 with no number
     still means stop.
+
+    The body is read BEFORE the header, because the OpenCodex hub sends a truthful body
+    with an untruthful header: "The usage limit has been reached" next to
+    `Retry-After: 2`. A body that names an exhausted allowance or a cooldown deadline
+    is the better witness of the two.
     """
+    if _EXHAUSTED_RE.search(detail or ''):
+        return SUBSCRIPTION_EXHAUSTED_PARK_S
+    m = _COOLDOWN_UNTIL_RE.search(detail or '')
+    if m:
+        import calendar
+        stamp = m.group(1).split('.')[0]
+        until = calendar.timegm(time.strptime(stamp, '%Y-%m-%dT%H:%M:%S'))
+        return max(1.0, until - (now if now is not None else time.time()))
     try:
         ra = headers.get('Retry-After') if headers else None
         if ra:
@@ -821,6 +944,12 @@ CONCURRENCY = {
     # C=3 (66%), with per-call latency growing 7.0s -> 17.0s -> 26.4s. More
     # volume from this lane comes from a bigger batch, not from more workers.
     'a6': int(os.environ.get('HANPATCH_A6_CONCURRENCY', '1')),
+    # Four ChatGPT seats behind the hub's own round-robin. Codex guidance for parallel
+    # use is three to six sessions per account and CODEX_CONCURRENCY below carries 6
+    # for ONE account, so 8 across four is conservative. UNMEASURED on the OpenAI
+    # seats (pool at 100% weekly usage when written); re-measure after 2026-09-15 and
+    # set the value from rpm * latency / 60 like the lanes above.
+    'oci': int(os.environ.get('HANPATCH_OCI_CONCURRENCY', '8')),
 }
 CODEX_CONCURRENCY = int(os.environ.get('HANPATCH_CODEX_CONCURRENCY', '6'))
 # Per ACCOUNT, like Codex: the gate key is the lane prefix, so each Claude account holds its own
@@ -887,6 +1016,15 @@ PRICES = {
 # Left at 0, the ledger still records tokens and `cost_of` reports no dollars for them -
 # an unpriced row is honest, a guessed one is not.
 A6_RATE = float(os.environ.get('HANPATCH_A6_USD_PER_MTOK', '0.0024') or 0)
+
+# Endpoints that are not free and not metered either: a flat-rate account sits behind
+# them, so throughput costs no tokens but the allowance is finite and unreported. They
+# are excluded from by-role admission in `registry_models` for that reason, and
+# `metered()` must not report them as billing per token - a run that names `oci` is
+# spending a weekly allowance, not dollars, and the warning has to say which.
+# `webgpt` is keyless; `oci` carries the hub's API key. The set, not the key column,
+# is what decides the kind.
+SUBSCRIPTION_ENDPOINTS = frozenset({'webgpt', 'oci'})
 
 # Endpoints whose price is uniform across models. A row from one of these is NEVER
 # priced from PRICES, even when its model name appears there.
@@ -1002,8 +1140,15 @@ RETIRED_PROVIDERS = ('deepseek',)
 #   metered     a6 (짱쫀쿠). Costs money per token, so it is only ever reachable
 #               because it is named here explicitly - `registry_models` refuses to
 #               admit a keyed endpoint by role, and that rule is not weakened.
-#   subscription  codex1/2/3. Flat-rate, so throughput is free but each account
-#               has a usage limit that ends the lane for hours when hit.
+#   subscription  codex1 + oci. Flat-rate, so throughput is free but each account
+#               has a usage limit that ends the lane for hours (or the week) when hit.
+#               `codex1` is the Pro account, driven by `codex exec`. `oci` is the
+#               OpenCodex hub rotating the four team seats over HTTP - the same
+#               identities `codex2..5` shell out to, so those CLI lanes are NOT listed
+#               here as well: two paths onto one allowance is not twice the capacity,
+#               and driving the seats behind the hub's back blinds its quota routing.
+#               Same model as the measured codex lanes (luna at `low`: 24/24 strings,
+#               line counts intact) so the quality finding carries over.
 # A run on `all` survives losing any one kind: the free lanes cover a Codex
 # usage-limit wall, Codex covers a free-tier daily exhaustion, and a6 covers the
 # case where both are out.
@@ -1014,9 +1159,13 @@ POOL_ALIASES = {
         'groq:openai/gpt-oss-120b',
         'a6:deepseek-v4-flash',
         'codex1:gpt-5.6-luna',
-        'codex2:gpt-5.6-luna',
-        'codex3:gpt-5.6-luna',
+        'oci:gpt-5.6-luna',
     ],
+    # The hub alone. One word for "spend the team seats on this run": the model is the
+    # one the DQ7 upgrade rounds were produced on (14,534 recorded hub calls), and it is
+    # named here rather than in `all` because astra is the most expensive seat-hour on
+    # the pool and a mixed run does not need it.
+    'oci': ['oci:gpt-6-astra'],
 }
 
 
@@ -1051,7 +1200,19 @@ def metered(pool):
     # ClaudeProvider do not have one, and reaching for it turned a cost warning
     # into an AttributeError that killed pool construction.
     return [p for p in pool
-            if ENDPOINTS.get(p.id.split(':', 1)[0], (None, None, None))[1]]
+            if ENDPOINTS.get(p.id.split(':', 1)[0], (None, None, None))[1]
+            and p.id.split(':', 1)[0] not in SUBSCRIPTION_ENDPOINTS]
+
+
+def subscription(pool):
+    """Lanes in this pool that draw on a flat-rate allowance.
+
+    Reported next to `metered` at build time for the same reason: the allowance is
+    shared with every other consumer of those accounts (the gjc `oci-opencodex`
+    provider and the `codex2..5` CLI lanes are the SAME four seats), and a corpus run
+    can drain a week of it in a day without a single invoice to notice.
+    """
+    return [p for p in pool if p.id.split(':', 1)[0] in SUBSCRIPTION_ENDPOINTS]
 
 
 def build_pool(models=None, role='batch_translation'):
@@ -1095,5 +1256,11 @@ def build_pool(models=None, role='batch_translation'):
         sys.stderr.write(
             f'pool: METERED lane(s) in this run: {[p.id for p in priced]} - '
             f'these bill per token\n')
+    flat = subscription(pool)
+    if flat:
+        sys.stderr.write(
+            f'pool: SUBSCRIPTION lane(s) in this run: {[p.id for p in flat]} - '
+            f'these draw on a flat-rate allowance shared with every other consumer '
+            f'of those accounts\n')
     sys.stderr.flush()
     return pool

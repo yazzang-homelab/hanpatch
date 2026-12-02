@@ -265,11 +265,12 @@ def build(rom=None, out=None, quiet=False):
                     'expected_write',
                     'write_plan returned %s; it must be an '
                     'expected_write.WritePlan' % type(plan).__name__)
-            if not plan.writes:
+            if not plan.writes and plan.append is None:
                 raise GateFailed(
                     'expected_write',
-                    'the write plan declares no writes; an empty plan cannot '
-                    'distinguish a correct build from an untouched one')
+                    'the write plan declares no writes and no append; an empty '
+                    'plan cannot distinguish a correct build from an untouched '
+                    'one')
         source_bytes = None
         if plan is not None:
             with open(rom, 'rb') as fh:
@@ -300,17 +301,23 @@ def build(rom=None, out=None, quiet=False):
                 raise GateFailed('expected_write',
                                  '%d undeclared write(s): %s'
                                  % (len(problems), problems[:5]))
-        report['expected_write'] = ('checked %d declared write(s)' % len(plan.writes)
-                                    if plan is not None else 'not declared')
+        if plan is not None:
+            summary = 'checked %d declared write(s)' % len(plan.writes)
+            if plan.append is not None:
+                summary += (' and %d appended byte(s) owned by %r'
+                            % (plan.append.suffix_length(plan.source_length),
+                               plan.append.owner))
+            report['expected_write'] = summary
+        else:
+            report['expected_write'] = 'not declared'
         if _ledger_active() and plan is not None:
             from hanpatch import stage_ledger
             try:
                 stage_ledger.record(
                     'STATIC_BINARY_QA', stage_ledger.PASS,
                     evidence='structural gates + byte ownership',
-                    reason='byte ownership checked %d declared write(s) against '
-                           'the source and the built artifact'
-                           % len(plan.writes))
+                    reason='byte ownership %s against the source and the built '
+                           'artifact' % summary)
             except Exception as err:  # pragma: no cover - defensive
                 print('stage ledger: could not qualify STATIC_BINARY_QA: %s'
                       % err, flush=True)

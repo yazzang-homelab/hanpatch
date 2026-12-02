@@ -108,6 +108,65 @@ hanpatch build && hanpatch verify
 `qa_upgrade`만 나머지를 여는 조건이고, 나머지는 독립이다. 말투 계약 없이 바이트 소유권만
 쓰거나, 쓰기 계획 없이 실행 증거만 제출할 수 있다.
 
+## Ghidra 정적 역공학
+
+`hanpatch ghidra analyze --help`와 `hanpatch ghidra verify --help`로 실행·증거 검증
+인자를 확인한다. `python -m hanpatch.ghidra`도 같은 구현을 사용한다. Ghidra 설치는
+별도로 준비해야 하며 이 명령은 설치하거나 ROM을 패치하지 않는다.
+
+이 도구는 `krpatch` 트랙 1~4의 공용 조사 수단이다. 압축 해제 함수, 문자열 참조,
+글리프 셀 계산과 자산 소비 경로를 조사하되 파서·주입기는 기존 플랫폼/어댑터에 구현한다.
+CPU 지원만으로 콘솔 로더나 뱅크·오버레이의 정확성이 보장되지는 않는다.
+
+분석 입력과 원본 ROM의 해시를 결속하고, 결과 검증 시 다시 읽어 대조한다. 두 파일의
+해시 결속은 해당 멤버가 그 ROM에서 올바르게 추출되었다는 증명이 아니므로, 추출 경로와
+무수정 왕복은 기존 컨테이너 검증에서 별도로 확인해야 한다. 디컴파일·정적 참조는 조사
+근거이지 실제 소비 증거가 아니다. 결과에 담긴 주소는 파일 오프셋으로 추정하지 않는다.
+
+정적 결과를 `runtime_evidence`로 제출하거나 `RUNTIME_SMOKE`·그래픽·말투 게이트의
+PASS로 승격하지 않는다. 후보 함수·주소는 에뮬레이터에서 저장→적재→선택→표시를
+추적하는 출발점이다. 해시 검증은 변조 탐지용 체크섬이며 서명이나 진실성 판정이 아니다.
+
+### GBC 뱅크 인식 코드 위치 어댑터
+
+GhidraBoy가 설치된 Ghidra에서 다음 명령으로 명시적인 코드 위치를 가져온다.
+`--adapter gbc`가 SM83·compiler·GameBoyLoader를 선택하며, 다른 설정으로 조용히 대체하지 않는다.
+이 경로는 원본 전체 ROM을 입력으로 사용한다.
+
+```sh
+hanpatch ghidra analyze --ghidra-home "$GHIDRA_HOME" --adapter gbc \
+  --source-rom game.gbc --input game.gbc --member whole-rom \
+  --locations locations.json --out analysis-gbc
+hanpatch ghidra verify --out analysis-gbc --source-rom game.gbc \
+  --input game.gbc --locations locations.json
+```
+
+`locations.json`은 `schema_version: 1`, `kind: "code_locations"`, `platform: "gbc"`,
+실제 ROM의 `source_sha256`, `provenance`, `locations` 배열을 갖는다. 각 행은 고유 `id`,
+정수 `bank`, 정수 CPU 주소 `pc`, 정확히 한 명령의 소문자 hex `bytes`를 선언한다.
+`id`는 `[A-Za-z_][A-Za-z0-9_]{0,63}`, `source_sha256`은 소문자 64자리 hex다.
+`provenance`는 `declared`(기존 분석자가 선언한 위치) 또는 `observed`(제출자가 관측했다고
+주장하는 위치)다. `observed`라는 단어만으로 실행이 입증되지는 않으며 수집 원본은 별도로
+보존해야 한다. 프레임 표본 사이에 호출 관계를 만들어내거나 bank를 추측해서는 안 된다.
+
+어댑터는 헤더·ROM 크기·해시·뱅크 범위·윈도 경계·원본 명령 바이트를 검사한다.
+Ghidra 가져오기는 메모리 블록 전체 바이트까지 대조하며, 잘못된 매핑이나 기존 데이터와의
+충돌을 지우고 진행하지 않는다. 동일한 CPU 주소의 다른 뱅크는 별도 코드 위치다.
+MBC5의 ROMX bank 0과 MBC1의 지원되는 ROM0 재매핑은 별도 오버레이로 보존한다.
+RAM 실행·알 수 없는 뱅크·미지원 mapper는 거부한다. 이 기능은 **명시된 위치의 가져오기**이며
+라이브 추적 수집기나 MBC 상태의 자동 추론기가 아니다. 모든 GBC 게임의 코드가 자동으로
+발견된다는 주장을 하지 않는다.
+
+결속 사이드카는 `static_analysis_binding` v2다. 외부 위치 문서·정규화 계획·어댑터 코드·
+Java importer·가져오기 영수증을 함께 결속한다. 이전 v1 사이드카는 새 검증기가 거부한다.
+기존 증거를 고쳐 승격하지 말고 새 출력 디렉터리에 다시 분석한다.
+
+다른 플랫폼은 `hanpatch/ghidra_adapters/`에 `ADAPTER_VERSION`, `PROCESSOR`, `COMPILER`,
+`LOADER`, `prepare(rom, document)`를 가진 모듈과 해당 테스트를 추가하고 `get_adapter`
+레지스트리에 등록한다. `prepare`는 ROM 바이트로 재도출한 `code_location_plan`을 반환한다.
+CPU·mapper 규칙은 그 모듈에만 두며, 공통 실행기와 Java importer에 플랫폼 분기를 추가하지
+않는다. 미등록 플랫폼에는 generic fallback이 없다.
+
 ## 구조
 
 ```

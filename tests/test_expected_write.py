@@ -339,6 +339,438 @@ class Persistence(unittest.TestCase):
             del config
 
 
+# --------------------------------------------------------------------------
+# Append ownership: the suffix beyond the original EOF is declared, hashed
+# before injection and authenticated whole - filler included.
+# --------------------------------------------------------------------------
+
+PAYLOAD = b'appended-payload'
+ALIGN_GAP = bytes(3)
+FILLER = b'\xff' * 13
+SUFFIX = PAYLOAD + ALIGN_GAP + FILLER
+FINAL_LENGTH = TOTAL + len(SUFFIX)
+
+
+def _sha(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def append_hash(owner='ext', suffix=SUFFIX, final_length=None):
+    return ew.AppendDeclaration(
+        final_length=TOTAL + len(suffix) if final_length is None else final_length,
+        owner=owner, expected_sha256=_sha(suffix))
+
+
+def append_hex(owner='ext', suffix=SUFFIX):
+    return ew.AppendDeclaration(final_length=TOTAL + len(suffix), owner=owner,
+                                expected_hex=suffix.hex())
+
+
+def append_plan(writes=(), protected=None, append=None):
+    return ew.plan_from_writes(
+        SOURCE, list(writes),
+        protected=protected_spans() if protected is None else protected,
+        append=append_hash() if append is None else append)
+
+
+class AppendDeclarationShape(unittest.TestCase):
+    def test_both_expectation_modes_construct(self):
+        self.assertEqual(append_hash().as_dict(),
+                         {'final_length': FINAL_LENGTH, 'owner': 'ext',
+                          'expected_sha256': _sha(SUFFIX)})
+        self.assertEqual(append_hex().as_dict(),
+                         {'final_length': FINAL_LENGTH, 'owner': 'ext',
+                          'expected_hex': SUFFIX.hex()})
+
+    def test_exactly_one_expectation(self):
+        with self.assertRaises(ew.PlanError):
+            ew.AppendDeclaration(final_length=FINAL_LENGTH, owner='ext')
+        with self.assertRaises(ew.PlanError):
+            ew.AppendDeclaration(final_length=FINAL_LENGTH, owner='ext',
+                                 expected_sha256=_sha(SUFFIX),
+                                 expected_hex=SUFFIX.hex())
+
+    def test_owner_must_be_nonblank(self):
+        for owner in ('', '   ', None, 3):
+            with self.assertRaises(ew.PlanError):
+                ew.AppendDeclaration(final_length=FINAL_LENGTH, owner=owner,
+                                     expected_sha256=_sha(SUFFIX))
+
+    def test_bool_and_nonpositive_final_length_refused(self):
+        for bad in (True, 0, -1, '32', 1.5):
+            with self.assertRaises(ew.PlanError):
+                ew.AppendDeclaration(final_length=bad, owner='ext',
+                                     expected_sha256=_sha(SUFFIX))
+
+    def test_bad_digest_and_bad_hex_refused(self):
+        for bad in ('abc', 'G' * 64, _sha(SUFFIX).upper(), 5):
+            with self.assertRaises(ew.PlanError):
+                ew.AppendDeclaration(final_length=FINAL_LENGTH, owner='ext',
+                                     expected_sha256=bad)
+        for bad in ('zz', 'abc', 7):
+            with self.assertRaises(ew.PlanError):
+                ew.AppendDeclaration(final_length=FINAL_LENGTH, owner='ext',
+                                     expected_hex=bad)
+
+    def test_hex_length_must_match_the_suffix(self):
+        short = ew.AppendDeclaration(final_length=FINAL_LENGTH, owner='ext',
+                                     expected_hex=SUFFIX[:-1].hex())
+        with self.assertRaises(ew.PlanError) as ctx:
+            append_plan(append=short)
+        self.assertIn('bytes', str(ctx.exception))
+
+    def test_final_length_must_grow(self):
+        for final_length in (TOTAL, TOTAL - 1):
+            with self.assertRaises(ew.PlanError):
+                append_plan(append=append_hash(final_length=final_length))
+
+    def test_plan_with_append_needs_exact_source_identity(self):
+        app = append_hash()
+        with self.assertRaises(ew.PlanError):
+            ew.WritePlan(append=app)
+        with self.assertRaises(ew.PlanError):
+            ew.WritePlan(append=app, source_length=TOTAL)
+        with self.assertRaises(ew.PlanError):
+            ew.WritePlan(append=app, source_sha256=_sha(SOURCE))
+        with self.assertRaises(ew.PlanError):
+            ew.WritePlan(append=app, source_sha256=_sha(SOURCE),
+                         source_length=True)
+        with self.assertRaises(ew.PlanError):
+            ew.WritePlan(append=app, source_sha256='nothex',
+                         source_length=TOTAL)
+        with self.assertRaises(ew.PlanError):
+            ew.WritePlan(append={'final_length': FINAL_LENGTH, 'owner': 'ext',
+                                 'expected_sha256': _sha(SUFFIX)},
+                         source_sha256=_sha(SOURCE), source_length=TOTAL)
+        ok = ew.WritePlan(append=app, source_sha256=_sha(SOURCE),
+                          source_length=TOTAL)
+        self.assertIs(ok.append, app)
+
+    def test_plan_without_append_is_unchanged(self):
+        plan = ew.WritePlan()
+        self.assertIsNone(plan.append)
+        self.assertNotIn('append', plan.as_dict())
+
+
+class AppendDocumentLoading(unittest.TestCase):
+    def _doc(self, **append):
+        base = {'final_length': FINAL_LENGTH, 'owner': 'ext',
+                'expected_sha256': _sha(SUFFIX)}
+        base.update(append)
+        return {'schemaVersion': 1, 'source_sha256': _sha(SOURCE),
+                'source_length': TOTAL, 'writes': [], 'protected': [],
+                'append': base}
+
+    def test_hash_and_literal_documents_round_trip(self):
+        for app in (append_hash(), append_hex()):
+            plan = append_plan(writes=[(slot_offset(0), SLOT, 'fixture/0')],
+                               append=app)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, 'plan.json')
+                plan.save(path)
+                reloaded = ew.WritePlan.load(path)
+            self.assertEqual(reloaded.as_dict(), plan.as_dict())
+            self.assertEqual(reloaded.as_dict()['append'], app.as_dict())
+            final = write_slot(SOURCE, 0, '알파') + SUFFIX
+            self.assertEqual(reloaded.verify(SOURCE, final), [])
+
+    def test_constructor_and_loader_agree(self):
+        loaded = ew.WritePlan.from_dict(self._doc())
+        built = ew.WritePlan(source_sha256=_sha(SOURCE), source_length=TOTAL,
+                             append=append_hash())
+        self.assertEqual(loaded.as_dict(), built.as_dict())
+
+    def test_unknown_top_level_key_is_refused(self):
+        doc = self._doc()
+        doc['apend'] = doc.pop('append')
+        with self.assertRaises(ew.PlanError) as ctx:
+            ew.WritePlan.from_dict(doc)
+        self.assertIn('apend', str(ctx.exception))
+
+    def test_unknown_nested_append_key_is_refused(self):
+        with self.assertRaises(ew.PlanError) as ctx:
+            ew.WritePlan.from_dict(self._doc(offset=TOTAL))
+        self.assertIn('offset', str(ctx.exception))
+
+    def test_malformed_append_documents_are_refused(self):
+        cases = [
+            self._doc(final_length=True),
+            self._doc(final_length=TOTAL),
+            self._doc(owner=''),
+            self._doc(expected_sha256='xyz'),
+            self._doc(expected_hex='00'),
+        ]
+        both = self._doc(expected_hex=SUFFIX.hex())
+        neither = self._doc()
+        del neither['append']['expected_sha256']
+        missing_owner = self._doc()
+        del missing_owner['append']['owner']
+        not_object = self._doc()
+        not_object['append'] = [FINAL_LENGTH]
+        no_source = self._doc()
+        del no_source['source_sha256']
+        bool_source_len = self._doc()
+        bool_source_len['source_length'] = True
+        cases += [both, neither, missing_owner, not_object, no_source,
+                  bool_source_len]
+        for doc in cases:
+            with self.assertRaises(ew.PlanError, msg=repr(doc.get('append'))):
+                ew.WritePlan.from_dict(doc)
+
+
+class AppendVerification(unittest.TestCase):
+    def test_append_only_clean_build(self):
+        plan = append_plan()
+        self.assertEqual(plan.verify(SOURCE, SOURCE + SUFFIX), [])
+
+    def test_append_plus_original_write_clean_build(self):
+        plan = append_plan(writes=[(slot_offset(0), SLOT, 'fixture/0')],
+                           append=append_hex())
+        final = write_slot(SOURCE, 0, '알파') + SUFFIX
+        self.assertEqual(plan.verify(SOURCE, final), [])
+
+    def test_growth_and_truncation_without_append_still_refused(self):
+        plan = ew.plan_from_writes(SOURCE, [], protected=protected_spans())
+        for final in (SOURCE + SUFFIX, SOURCE[:-1]):
+            findings = plan.verify_final(SOURCE, final)
+            self.assertEqual([f.reason for f in findings], [ew.LENGTH_CHANGED])
+
+    def test_wrong_final_sizes_are_refused_as_length_changed(self):
+        plan = append_plan()
+        for final in (SOURCE,                        # unchanged length
+                      SOURCE + SUFFIX[:-1],          # short suffix
+                      SOURCE + SUFFIX + b'\x00',     # extra undeclared byte
+                      SOURCE + SUFFIX + SUFFIX,      # oversized
+                      SOURCE[:-1]):                  # truncated
+            findings = plan.verify_final(SOURCE, final)
+            self.assertEqual([f.reason for f in findings], [ew.LENGTH_CHANGED],
+                             'final length %d' % len(final))
+
+    def test_wrong_payload_is_a_distinct_finding(self):
+        plan = append_plan()
+        bad = bytearray(SUFFIX)
+        bad[0] ^= 0x01
+        findings = plan.verify_final(SOURCE, SOURCE + bytes(bad))
+        self.assertEqual([f.reason for f in findings],
+                         [ew.APPENDED_CONTENT_MISMATCH])
+        self.assertEqual(findings[0].offset, TOTAL)
+        self.assertEqual(findings[0].length, len(SUFFIX))
+        self.assertEqual(findings[0].owner, 'ext')
+
+    def test_wrong_filler_is_refused_even_with_correct_payload(self):
+        # Filler and alignment gaps are owned bytes too, in both modes.
+        wrong = PAYLOAD + ALIGN_GAP + b'\x00' * len(FILLER)
+        for app in (append_hash(), append_hex()):
+            plan = append_plan(append=app)
+            findings = plan.verify_final(SOURCE, SOURCE + wrong)
+            self.assertEqual([f.reason for f in findings],
+                             [ew.APPENDED_CONTENT_MISMATCH])
+
+    def test_undeclared_prefix_mutation_with_correct_suffix(self):
+        plan = append_plan()
+        final = bytearray(SOURCE + SUFFIX)
+        final[HEADER - 1] = 0xFF
+        findings = plan.verify_final(SOURCE, bytes(final))
+        self.assertEqual([f.reason for f in findings], [ew.UNREGISTERED_DIFF])
+        self.assertEqual(findings[0].offset, HEADER - 1)
+
+    def test_insertion_that_shifts_original_bytes_is_refused(self):
+        # Same final length as a legitimate append, but bytes inserted mid-file.
+        shifted = SOURCE[:HEADER] + SUFFIX + SOURCE[HEADER:]
+        self.assertEqual(len(shifted), FINAL_LENGTH)
+        findings = append_plan().verify_final(SOURCE, shifted)
+        reasons = {f.reason for f in findings}
+        self.assertIn(ew.UNREGISTERED_DIFF, reasons)
+        self.assertNotIn(ew.LENGTH_CHANGED, reasons)
+
+    def test_raw_source_mismatch_is_refused_before_inject(self):
+        plan = append_plan()
+        padded = SOURCE + bytes(len(SUFFIX))       # source padded to final size
+        other = write_slot(SOURCE, 0, 'other-revision')
+        for src in (padded, other, SOURCE[:-1]):
+            findings = plan.verify_source(src)
+            self.assertTrue(findings)
+            self.assertEqual({f.reason for f in findings}, {ew.WRONG_ORIGINAL})
+        # And verify_final refuses to split prefix/suffix on a wrong-size source.
+        findings = plan.verify_final(padded, padded + SUFFIX)
+        self.assertEqual([f.reason for f in findings], [ew.WRONG_ORIGINAL])
+
+    def test_ordinary_write_may_not_cross_eof_even_with_append(self):
+        with self.assertRaises(ew.PlanError):
+            append_plan(writes=[(TOTAL - 4, 8, 'crosses-eof')])
+        entry = ew.WriteEntry(offset=TOTAL - 4, length=8, owner='crosses-eof',
+                              original_hex='00' * 8)
+        plan = ew.WritePlan(writes=[entry], source_sha256=_sha(SOURCE),
+                            source_length=TOTAL, append=append_hash())
+        findings = plan.verify_source(SOURCE)
+        self.assertIn(ew.WRONG_ORIGINAL, {f.reason for f in findings})
+        self.assertTrue(any(f.owner == 'crosses-eof' for f in findings))
+
+    def test_source_overlap_and_protection_still_refused_with_append(self):
+        plan = append_plan(writes=[(slot_offset(0), SLOT, 'a'),
+                                   (slot_offset(0) + 4, SLOT, 'b'),
+                                   (0, 4, 'hdr')])
+        reasons = {f.reason for f in plan.verify_source(SOURCE)}
+        self.assertIn(ew.OVERLAPPING_WRITES, reasons)
+        self.assertIn(ew.PROTECTED_REGION, reasons)
+
+    def test_protected_suffix_intersection_is_refused(self):
+        # Protected spans beyond original EOF are enforced against the append.
+        for span in ((TOTAL + 4, 4, 'reserved beyond eof'),
+                     (TOTAL - 2, 4, 'straddles eof'),
+                     (FINAL_LENGTH - 1, 8, 'runs past final')):
+            plan = append_plan(protected=protected_spans() + [span])
+            findings = plan.verify_source(SOURCE)
+            self.assertEqual([f.reason for f in findings], [ew.PROTECTED_REGION],
+                             span)
+            self.assertEqual(findings[0].owner, 'ext')
+        clear = append_plan(protected=protected_spans()
+                            + [(FINAL_LENGTH, 4, 'past the final artifact')])
+        self.assertEqual(clear.verify_source(SOURCE), [])
+
+    def test_plan_from_writes_derives_identity_from_raw_source(self):
+        plan = append_plan()
+        self.assertEqual(plan.source_length, TOTAL)
+        self.assertEqual(plan.source_sha256, _sha(SOURCE))
+
+
+class AppendThroughThePipeline(unittest.TestCase):
+    """pipeline.build() with collaborators mocked; the artifact is read back."""
+
+    def _run_build(self, tmp, plan_factory, inject_suffix, tamper=None):
+        from hanpatch import adapter, config, manifest, pipeline, qagate
+        from hanpatch import stage_ledger as sl
+
+        rom = os.path.join(tmp, 'source.bin')
+        with open(rom, 'wb') as fh:
+            fh.write(SOURCE)
+        out_path = os.path.join(tmp, 'built.bin')
+        out_dir = os.path.join(tmp, 'work')
+        os.makedirs(out_dir, exist_ok=True)
+        calls = {'inject': 0, 'revoke': 0}
+
+        class Stub:
+            def write_plan(self, rom_path, sealed):
+                return plan_factory(rom_path)
+
+            def inject(self, sealed, rom_path, out_path_):
+                calls['inject'] += 1
+                with open(rom_path, 'rb') as fh:
+                    data = fh.read() + inject_suffix
+                with open(out_path_, 'wb') as fh:
+                    fh.write(data)
+                if tamper is not None:
+                    tamper(out_path_)
+                # Deliberately claims the declared suffix regardless of what
+                # landed on disk: the pipeline must not believe this.
+                return {'appended': len(SUFFIX)}
+
+        def revoke():
+            calls['revoke'] += 1
+
+        saved = (pipeline.gates, config.out, config.profile, manifest.load,
+                 adapter.project_adapter, config.cfg, config.dist,
+                 config.built_name, qagate.revoke)
+        try:
+            pipeline.gates = lambda quiet=False: {'inputs': {}}
+            config.out = lambda *p: os.path.join(out_dir, *p) if p else out_dir
+            config.profile = lambda: {sl.ACTIVATION_KEY: {
+                'schema_version': sl.SCHEMA_VERSION}}
+            manifest.load = lambda: {'entries': {'x/0': 'text'},
+                                     'digest': 'd' * 64,
+                                     'ruleset': manifest.RULESET}
+            adapter.project_adapter = lambda: Stub()
+            config.cfg = lambda: {'rom': rom}
+            config.dist = lambda *a: out_path
+            config.built_name = lambda: 'built.bin'
+            qagate.revoke = revoke
+
+            sl.bootstrap(ruleset=manifest.RULESET, force=True)
+            for gate in sl.GATE_TOKEN:
+                sl.record_gate_stage(gate, checked=1)
+            try:
+                report = pipeline.build(rom=rom, out=out_path, quiet=True)
+            finally:
+                self._ledger = sl.summary()
+            return report, calls
+        finally:
+            (pipeline.gates, config.out, config.profile, manifest.load,
+             adapter.project_adapter, config.cfg, config.dist,
+             config.built_name, qagate.revoke) = saved
+
+    @staticmethod
+    def _factory(rom_path):
+        with open(rom_path, 'rb') as fh:
+            src = fh.read()
+        return ew.plan_from_writes(src, [], protected=protected_spans(),
+                                   append=append_hash())
+
+    def test_valid_append_only_plan_is_accepted_and_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report, calls = self._run_build(tmp, self._factory, SUFFIX)
+        self.assertEqual(calls, {'inject': 1, 'revoke': 0})
+        self.assertIn('0 declared write(s)', report['expected_write'])
+        self.assertIn('%d appended byte(s)' % len(SUFFIX),
+                      report['expected_write'])
+        self.assertIn("'ext'", report['expected_write'])
+
+    def test_truly_empty_plan_is_still_refused_before_inject(self):
+        from hanpatch import pipeline
+
+        def factory(rom_path):
+            with open(rom_path, 'rb') as fh:
+                return ew.plan_from_writes(fh.read(), [],
+                                           protected=protected_spans())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(pipeline.GateFailed) as ctx:
+                self._run_build(tmp, factory, SUFFIX)
+        self.assertEqual(ctx.exception.stage, 'expected_write')
+        self.assertIn('no append', ctx.exception.detail)
+
+    def test_wrong_raw_source_refuses_before_inject(self):
+        from hanpatch import pipeline
+
+        def factory(rom_path):
+            # Plan pinned to a different revision than the file on disk.
+            other = write_slot(SOURCE, 1, 'other-revision')
+            return ew.plan_from_writes(other, [], protected=protected_spans(),
+                                       append=append_hash())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(pipeline.GateFailed) as ctx:
+                report, calls = self._run_build(tmp, factory, SUFFIX)
+        self.assertEqual(ctx.exception.stage, 'expected_write')
+        self.assertIn('precondition', ctx.exception.detail)
+        # inject never ran: no artifact exists.
+        self.assertFalse(os.path.exists(os.path.join(tmp, 'built.bin')))
+
+    def test_changed_on_disk_suffix_revokes_despite_inject_statistics(self):
+        from hanpatch import pipeline
+        from hanpatch import stage_ledger as sl
+
+        def tamper(path):
+            with open(path, 'r+b') as fh:
+                fh.seek(TOTAL + len(PAYLOAD) + len(ALIGN_GAP))
+                fh.write(b'\x00')            # one filler byte flipped on disk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(pipeline.GateFailed) as ctx:
+                self._run_build(tmp, self._factory, SUFFIX, tamper=tamper)
+        self.assertEqual(ctx.exception.stage, 'expected_write')
+        self.assertIn(ew.APPENDED_CONTENT_MISMATCH, ctx.exception.detail)
+        self.assertEqual(self._ledger['STATIC_BINARY_QA'], sl.FAIL)
+
+    def test_short_on_disk_suffix_revokes_approval(self):
+        from hanpatch import pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(pipeline.GateFailed) as ctx:
+                self._run_build(tmp, self._factory, SUFFIX[:-1])
+        self.assertIn(ew.LENGTH_CHANGED, ctx.exception.detail)
+
+
 class NoFixtureLeakIntoProduction(unittest.TestCase):
     def test_production_module_holds_no_fixture_constants(self):
         with open(os.path.join(ROOT, 'hanpatch', 'expected_write.py'),

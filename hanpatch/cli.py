@@ -5,6 +5,7 @@
     hanpatch extract
     hanpatch translate --family dialogue [--workers 4]
     hanpatch a6-translate ...                 isolated DQ7 A6 pilot (dedicated parser)
+    hanpatch ghidra analyze|verify ...       hash-bound static analysis (dedicated parser)
     hanpatch fonts
     hanpatch gates
     hanpatch qa      [--judges 2] [--workers 4]
@@ -530,6 +531,9 @@ def main(argv=None):
     if command and command[0] == 'a6-translate':
         from hanpatch import a6isolated_run
         return a6isolated_run.main(command[1:])
+    if command and command[0] == 'ghidra':
+        from hanpatch import ghidra
+        return ghidra.main(command[1:])
     ap = argparse.ArgumentParser(prog='hanpatch', description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
                                 allow_abbrev=False)
